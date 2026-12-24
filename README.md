@@ -50,7 +50,7 @@ Notebook v24 (`colab_pipeline_example.ipynb`) needs no Google Drive: set `BOOKS`
 |------|-------------|------|
 | 1 | Unpack GME (YAML + OGG) | `tttool export` / `tttool media` |
 | 2 | Transcribe DE | faster-whisper (`small` local / `large-v3-turbo` Colab) |
-| 3 | Translate DE → target language | Mistral API (`magistral-medium-latest`) |
+| 3 | Translate DE → target language | Claude Code (`claude -p`) |
 | 4 | TTS | edge-tts |
 | 5 | OGG conversion | ffmpeg (mono, 22050 Hz) |
 | 6 | Repack GME | `tttool assemble` or `gme_patch.py` (binary patch) |
@@ -61,14 +61,15 @@ Notebook v24 (`colab_pipeline_example.ipynb`) needs no Google Drive: set `BOOKS`
 - ffmpeg 7.1+ (`sudo apt install ffmpeg`)
 - tttool 1.11 at `~/.local/bin/tttool`
   → Download: https://github.com/entropia/tip-toi-reveng/releases
-- Mistral API key (https://console.mistral.ai/)
+- [Claude Code](https://claude.com/claude-code), installed and logged in (`claude`); translation uses your Claude plan, no API key needed.
+  Another model: `TIPTOI_CLAUDE_MODEL=opus` in `.env` (default: `sonnet`)
 
 ### Setup
 
 ```bash
 mkdir -p ~/.local/bin && cp tttool ~/.local/bin/tttool && chmod +x ~/.local/bin/tttool
 python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
-cp .env.example .env && nano .env   # MISTRAL_API_KEY=your_key_here
+claude   # log in once, then quit
 ```
 
 ### Usage
@@ -118,10 +119,10 @@ python pipeline.py 01_input/book.gme [OPTIONS]
 ### A note on dialects
 
 **Swiss German** works reasonably well — the CH voices in edge-tts sound convincing
-and Mistral translates into Swiss German solidly.
+and the translation into Swiss German is solid.
 
 **Vogtlandish, Bavarian, and Low German** unfortunately tend to sound like standard
-German. There are no proper dialect TTS voices available, and Mistral's translation
+German. There are no proper dialect TTS voices available, and the translation
 quality for these dialects is limited. These options are therefore more experimental
 than practical.
 
@@ -248,7 +249,7 @@ Le notebook v24 (`colab_pipeline_example.ipynb`) n'a plus besoin de Google Drive
 |-------|-------------|-------|
 | 1 | Décompresser GME (YAML + OGG) | `tttool export` / `tttool media` |
 | 2 | Transcription DE | faster-whisper |
-| 3 | Traduction DE → langue cible | Mistral API (`magistral-medium-latest`) |
+| 3 | Traduction DE → langue cible | Claude Code (`claude -p`) |
 | 4 | TTS | edge-tts |
 | 5 | Conversion OGG | ffmpeg (mono, 22050 Hz) |
 | 6 | Repackager GME | `tttool assemble` ou `gme_patch.py` |
@@ -273,11 +274,11 @@ identiques, seul l'audio change. **Alternative expérimentale :** `repack_tttool
 ### Note sur les dialectes
 
 **L'alémanique suisse** fonctionne plutôt bien — les voix CH d'edge-tts sont
-convaincantes et Mistral traduit correctement.
+convaincantes et la traduction est correcte.
 
 **Le vogtlandais, le bavarois et le bas allemand** sonnent malheureusement
 comme de l'allemand standard. Il n'existe pas de vraies voix TTS pour ces
-dialectes, et la qualité de traduction de Mistral y est limitée.
+dialectes, et la qualité de traduction y est limitée.
 Ces options sont donc plutôt expérimentales.
 
 ### Remerciements
@@ -331,7 +332,7 @@ Notebook v24 (`colab_pipeline_example.ipynb`) braucht kein Google Drive mehr: `B
 |---------|-------------|------|
 | 1 | GME entpacken (YAML + OGG) | `tttool export` / `tttool media` |
 | 2 | Transkription DE | faster-whisper |
-| 3 | Übersetzung DE → Zielsprache | Mistral API (`magistral-medium-latest`) |
+| 3 | Übersetzung DE → Zielsprache | Claude Code (`claude -p`) |
 | 4 | TTS | edge-tts |
 | 5 | OGG-Konvertierung | ffmpeg (Mono, 22050 Hz) |
 | 6 | GME neu packen | `tttool assemble` oder `gme_patch.py` |
@@ -341,7 +342,7 @@ Notebook v24 (`colab_pipeline_example.ipynb`) braucht kein Google Drive mehr: `B
 ```bash
 mkdir -p ~/.local/bin && cp tttool ~/.local/bin/tttool && chmod +x ~/.local/bin/tttool
 python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
-cp .env.example .env && nano .env   # MISTRAL_API_KEY=dein_key_hier
+claude   # einmal anmelden, dann beenden (anderes Modell: TIPTOI_CLAUDE_MODEL in .env)
 ```
 
 ### Verwendung
@@ -386,11 +387,11 @@ python pipeline.py 01_input/buch.gme [OPTIONEN]
 ### Dialekte: ein Hinweis
 
 **Schweizerdeutsch** funktioniert erfahrungsgemäß gut — die CH-Stimmen von
-edge-tts klingen überzeugend und Mistral übersetzt solide ins Schweizerdeutsche.
+edge-tts klingen überzeugend und die Übersetzung ins Schweizerdeutsche ist solide.
 
 **Vogtländisch, Bairisch und Plattdeutsch** klingen leider weitgehend wie
 Hochdeutsch. Echte Dialekt-TTS-Stimmen gibt es nicht; die verfügbaren Stimmen
-geben den Dialektcharakter kaum wieder. Auch die Übersetzungsqualität von Mistral
+geben den Dialektcharakter kaum wieder. Auch die Übersetzungsqualität
 ist für diese Dialekte eingeschränkt. Diese Optionen sind daher eher experimentell.
 
 ### Stimmen (8 pro Sprache)
@@ -471,7 +472,7 @@ ist für diese Dialekte eingeschränkt. Diese Optionen sind daher eher experimen
 01_input/       GME-Eingabedateien
 02_unpacked/    tttool-Output (YAML + OGG)
 03_transcripts/ Whisper-Transkripte (DE)
-04_translated/  Mistral-Übersetzungen
+04_translated/  Übersetzungen (Claude)
 05_tts_output/  edge-tts MP3-Dateien
 06_output/      Fertige *_fr / *_ch / *_vo / *_by / *_nd .gme
 backup/         Versionierte Skript-Backups

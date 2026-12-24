@@ -50,11 +50,11 @@ python gme_patch_same_lenght.py -i original.gme   # info only
 |-----------|--------|
 | New audio shorter than original | Zero-padding appended |
 | New audio larger | 10% faster → lower quality (q3…q0, 20k, 16k) → 16k and faster, up to 2x |
-| Still too large and over `--max-diff`, interactive mode | Menu: manual / ffmpeg / Mistral roundtrip |
-| Still too large, `max_diff=inf` (pipeline mode) | Mistral retranslation, then ffmpeg truncation, never interactive |
+| Still too large and over `--max-diff`, interactive mode | Menu: manual / ffmpeg / Claude roundtrip |
+| Still too large, `max_diff=inf` (pipeline mode) | Claude retranslation, then ffmpeg truncation, never interactive |
 | Result empty or not a valid OGG | Original audio is kept (since v11) |
 
-### Interactive menu (Option 3 — Mistral roundtrip)
+### Interactive menu (Option 3 — Claude roundtrip)
 
 Requires `--transcripts-dir`. No Whisper run needed — the German text is read
 from the existing transcript files created by the pipeline.
@@ -62,13 +62,13 @@ from the existing transcript files created by the pipeline.
 ```
 [1] Enter new text manually → Edge-TTS
 [2] Duration reduction (ffmpeg -t)
-[3] DE transcript → Mistral shorten+translate → Edge-TTS  ← auto after 3 min
+[3] DE transcript → Claude shorten+translate → Edge-TTS  ← auto after 3 min
 ```
 
 **Flow for Option 3:**
 1. Load German transcript from `03_transcripts/{book}/{stem}_v*.txt`
 2. Calculate target character count: `len(de_text) × (orig_bytes / new_bytes) × 0.85`
-3. Call Mistral with language-specific shorten+translate prompt
+3. Call Claude with language-specific shorten+translate prompt
 4. Generate new TTS with Edge-TTS using the correct voice from `speakers.json`
 5. If still too large: apply `atempo` or `ffmpeg -t` as fallback
 
@@ -96,7 +96,7 @@ idx   method                  orig     new    voice                             
 - `quality` — 10% faster, lower quality
 - `quality+atempo x1.25` — lowest quality and faster (total speed factor)
 - `original (...)` — replacement did not fit or was invalid, original audio kept
-- `retranslated` — German text → Mistral → Edge-TTS
+- `retranslated` — German text → Claude → Edge-TTS
 - `retranslated+atempo` — retranslated, then additionally sped up
 - `retranslated+truncated` — retranslated, then additionally truncated
 - `truncated` — duration reduced via ffmpeg -t
@@ -126,7 +126,7 @@ The pipeline passes `speakers_json`, `transcripts_dir`, and `max_diff=inf` autom
 - Python 3.10+
 - `ffmpeg` / `ffprobe`
 - `edge-tts` (`pip install edge-tts`)
-- `mistralai` + `MISTRAL_API_KEY` in `.env` (for Option 3 only)
+- Claude Code, installed and logged in (`claude`, for Option 3 and automatic shortening only)
 - `python-dotenv` (for `.env` loading)
 
 ## Acknowledgements

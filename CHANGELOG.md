@@ -1,5 +1,16 @@
 # Changelog – pipeline.py / Skripte / Notebooks
 
+## pipeline.py v42 – 2026-12-24
+### Übersetzung mit Claude statt Mistral
+- Neu: `claude_cli.py` ruft `claude -p` auf, ohne Werkzeuge und ohne Projektkontext. Es gilt die Anmeldung von
+  Claude Code, ein API-Schlüssel ist nicht nötig. Modell über `TIPTOI_CLAUDE_MODEL` (Standard `sonnet`)
+- `pipeline.py`, `gme_patch_same_lenght.py` (v12) und `retranslate_oversized.py` nutzen es, `mistralai` und
+  `MISTRAL_API_KEY` entfallen
+- Sind alle Texte schon übersetzt, braucht die Pipeline keinen Übersetzungsdienst mehr
+- Ist das Kontingent aufgebraucht, bricht der Lauf sofort mit Meldung ab; ein neuer Start setzt dort fort
+- `BATCH_MAX_CHARS` 1600 → 6000: weniger Aufrufe
+- Backup: `backup/pipeline_v41.py`
+
 ## pipeline.py v41 – 2026-12-24
 ### Schnellere Vertonung, bessere Qualität bei gleicher Länge, Mix-Fehler behoben
 - MP3s werden mit `--fast-tts` parallel erzeugt (`TTS_PARALLEL = 4`)

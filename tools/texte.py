@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Übersetzen ohne Mistral: Texte als nummerierte Liste ausgeben und Übersetzung einlesen.
+"""Übersetzen von Hand: Texte als nummerierte Liste ausgeben und Übersetzung einlesen.
 
   python tools/texte.py export BUCH          → 04_translated/BUCH/texte.tsv  (nr, Sekunden, deutsch)
   python tools/texte.py import BUCH fr       → prüft 04_translated/BUCH/fr_*.tsv

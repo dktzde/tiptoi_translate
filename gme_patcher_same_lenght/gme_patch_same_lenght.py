@@ -1,5 +1,5 @@
 """
-gme_patch_same_lenght.py v11 – GME Audio-Patcher (Binary-Patch, shift=0)
+gme_patch_same_lenght.py v12 – GME Audio-Patcher (Binary-Patch, shift=0)
 =========================================================================
 Ersetzt Audio in GME direkt im Binary. Jedes Ersatz-Audio wird auf exakt
 die Originalgröße gebracht (Padding oder Kompression). shift ist immer 0,
@@ -11,7 +11,7 @@ Längenanpassung pro Datei:
   - Über --max-diff → interaktives Menü (3 Min Timeout → Auto)
       Option 1: Beide anhören + neuen Text manuell eingeben
       Option 2: Dauer-Reduktion (ffmpeg -t)
-      Option 3: DE-Transkript → Mistral kürzt+übersetzt → Edge-TTS
+      Option 3: DE-Transkript → Claude kürzt+übersetzt → Edge-TTS
 
 Stimmen pro Datei via --speakers-json (Format: pipeline.py speakers.json).
 Protokoll-Datei wird neben der Ausgabe-GME geschrieben (*.log).
@@ -32,10 +32,12 @@ import struct
 import subprocess
 import sys
 import tempfile
-import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # claude_cli.py liegt im Hauptordner
+from claude_cli import ClaudeError, ask_claude
 
 
 # ─── Sprachkonfiguration ─────────────────────────────────────────────────────
@@ -52,8 +54,6 @@ LANG_CONFIG: dict[str, dict] = {
             "fr-BE-GerardNeural",
             "fr-CH-FabriceNeural",
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.8,
         "shorten_prompt": (
             "Tu es un traducteur pour livres enfants. Traduis le texte allemand suivant "
             "en français ET raccourcis-le à environ {target_chars} caractères. "
@@ -81,8 +81,6 @@ LANG_CONFIG: dict[str, dict] = {
             "de-DE-ConradNeural",
             "de-DE-KatjaNeural",
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.3,
         "shorten_prompt": (
             "Übersetze den folgenden deutschen Text ins Schweizerdeutsch (Berner Dialekt) "
             "UND kürze ihn auf ungefähr {target_chars} Zeichen. "
@@ -110,8 +108,6 @@ LANG_CONFIG: dict[str, dict] = {
             "de-CH-JanNeural",
             "de-AT-IngridNeural",
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.3,
         "shorten_prompt": (
             "Übersetze den folgenden deutschen Text ins Vogtländische UND kürze ihn "
             "auf ungefähr {target_chars} Zeichen. Verwende einfache, kindgerechte Sprache. "
@@ -138,8 +134,6 @@ LANG_CONFIG: dict[str, dict] = {
             "de-DE-ConradNeural",
             "de-DE-KatjaNeural",
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.3,
         "shorten_prompt": (
             "Übersetze den folgenden deutschen Text ins Bairische (Oberbairisch) UND kürze "
             "ihn auf ungefähr {target_chars} Zeichen. Verwende einfache, kindgerechte Sprache. "
@@ -166,8 +160,6 @@ LANG_CONFIG: dict[str, dict] = {
             "de-AT-JonasNeural",
             "de-CH-LeniNeural",
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.3,
         "shorten_prompt": (
             "Übersetze den folgenden deutschen Text ins Plattdeutsche (Niederdeutsch) UND "
             "kürze ihn auf ungefähr {target_chars} Zeichen. Verwende einfache, kindgerechte Sprache. "
@@ -317,75 +309,15 @@ def _find_transcript(stem: str, transcripts_dir: Path) -> str | None:
     return None
 
 
-# ─── Mistral Response Parsing ────────────────────────────────────────────────
+# ─── Kürzen+Übersetzen (claude -p) ────────────────────────────────────────────
 
-def _extract_text(content) -> str:
-    """Extrahiert Text aus Mistral-Antwort.
-    magistral-medium-latest (Reasoning) gibt content als Liste von Blöcken zurück,
-    Standard-Modelle als String.
-    """
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for block in content:
-            btype = getattr(block, "type", None) or (block.get("type") if isinstance(block, dict) else None)
-            if btype == "thinking":
-                continue
-            text = getattr(block, "text", None) or (block.get("text", "") if isinstance(block, dict) else "")
-            if text:
-                parts.append(text)
-        return "".join(parts)
-    return str(content)
-
-
-# ─── Mistral Kürzen+Übersetzen ────────────────────────────────────────────────
-
-def _shorten_translate_mistral(de_text: str, target_chars: int,
-                                lang: str) -> str | None:
-    """Ruft Mistral auf: deutschen Text kürzen + in Zielsprache übersetzen."""
+def _shorten_translate(de_text: str, target_chars: int, lang: str) -> str | None:
+    """Deutschen Text mit Claude kürzen + in Zielsprache übersetzen."""
+    cfg = LANG_CONFIG.get(lang, LANG_CONFIG["fr"])
     try:
-        from dotenv import load_dotenv
-        load_dotenv()
-    except ImportError:
-        pass
-
-    api_key = os.environ.get("MISTRAL_API_KEY")
-    if not api_key:
-        return None
-
-    try:
-        from mistralai import Mistral
-        cfg = LANG_CONFIG.get(lang, LANG_CONFIG["fr"])
-        prompt_tpl = cfg["shorten_prompt"]
-        system_msg = prompt_tpl.format(target_chars=target_chars)
-
-        client = Mistral(api_key=api_key)
-        kwargs = dict(
-            model=cfg["model"],
-            messages=[
-                {"role": "system", "content": system_msg},
-                {"role": "user",   "content": de_text},
-            ],
-            temperature=cfg.get("temperature", 0.5),
-            max_tokens=256,
-        )
-        waits = [60, 90, 180]
-        for attempt in range(len(waits) + 1):
-            try:
-                resp = client.chat.complete(**kwargs)
-                time.sleep(0.5)  # Rate-Limit schonen
-                return _extract_text(resp.choices[0].message.content).strip()
-            except Exception as e:
-                if ("429" in str(e) or "rate" in str(e).lower()) and attempt < len(waits):
-                    print(f"    ⚠ Rate Limit – warte {waits[attempt]}s...", flush=True)
-                    time.sleep(waits[attempt])
-                else:
-                    print(f"    ⚠ Mistral Fehler: {e}")
-                    return None
-        return None
-    except Exception as e:
-        print(f"    ⚠ Mistral Fehler: {e}")
+        return ask_claude(cfg["shorten_prompt"].format(target_chars=target_chars), de_text)
+    except ClaudeError as e:
+        print(f"    ⚠ {e}")
         return None
 
 
@@ -431,16 +363,16 @@ def _tts_to_ogg(text: str, voice: str, max_bytes: int) -> bytes | None:
 
 def _retranslate(de_text: str, new_len: int, max_bytes: int,
                  voice: str, lang: str) -> bytes | None:
-    """DE-Text → Mistral kürzt+übersetzt → Edge-TTS → OGG.
+    """DE-Text → Claude kürzt+übersetzt → Edge-TTS → OGG.
 
     target_chars = grob geschätzter Zielwert basierend auf Größenverhältnis.
-    Gibt None zurück wenn Mistral oder TTS nicht verfügbar.
+    Gibt None zurück wenn Claude oder TTS nicht verfügbar.
     """
     target_chars = max(10, int(len(de_text) * (max_bytes / new_len) * 0.85))
     print(f"    Ziel: ~{target_chars} Zeichen (DE-Text: {len(de_text)} Zeichen)")
 
-    print(f"    Mistral kürzt+übersetzt ({lang.upper()})...")
-    short_text = _shorten_translate_mistral(de_text, target_chars, lang)
+    print(f"    Claude kürzt+übersetzt ({lang.upper()})...")
+    short_text = _shorten_translate(de_text, target_chars, lang)
     if not short_text:
         return None
     print(f"    Ergebnis: \"{short_text[:60]}{'...' if len(short_text) > 60 else ''}\"")
@@ -452,28 +384,17 @@ def _retranslate(de_text: str, new_len: int, max_bytes: int,
 
 # ─── Batch-Retranslation ─────────────────────────────────────────────────────
 
-def _batch_retranslate_mistral(
+def _batch_retranslate(
     entries: list[dict],
     lang: str,
     batch_size: int = 20,
     max_chars_per_batch: int = 1000,
 ) -> dict[int, str | None]:
-    """Batch-Übersetzung via Mistral: max 20 Einträge ODER 1000 Zeichen pro Aufruf.
+    """Batch-Übersetzung via Claude: max 20 Einträge ODER 1000 Zeichen pro Aufruf.
 
     entries: [{'idx': int, 'de_text': str, 'orig_len': int, 'new_len': int}, ...]
     Returns: {idx: fr_text | None}
     """
-    try:
-        from dotenv import load_dotenv
-        load_dotenv()
-    except ImportError:
-        pass
-
-    api_key = os.environ.get("MISTRAL_API_KEY")
-    if not api_key:
-        print("  ⚠ Kein MISTRAL_API_KEY – Batch-Retranslation übersprungen")
-        return {}
-
     cfg = LANG_CONFIG.get(lang, LANG_CONFIG["fr"])
     system_msg = cfg.get("batch_prompt", cfg["shorten_prompt"].replace(" {target_chars} Zeichen", ""))
 
@@ -499,13 +420,6 @@ def _batch_retranslate_mistral(
     if not batches:
         return results
 
-    try:
-        from mistralai import Mistral
-        client = Mistral(api_key=api_key)
-    except Exception as e:
-        print(f"  ⚠ Mistral Import-Fehler: {e}")
-        return results
-
     for batch_num, batch in enumerate(batches, 1):
         total_chars = sum(len(e["de_text"]) for e in batch)
         print(f"\n  ═══ Batch {batch_num}/{len(batches)}: {len(batch)} Einträge, ~{total_chars} Zeichen ═══",
@@ -519,37 +433,17 @@ def _batch_retranslate_mistral(
             lines.append(f"[{n}] (Ziel: ~{target_chars} Zeichen) {entry['de_text']}")
         user_msg = "\n".join(lines)
 
-        print(f"\n--- Mistral System ---\n{system_msg}")
-        print(f"\n--- Mistral User ---\n{user_msg}", flush=True)
+        print(f"\n--- Claude System ---\n{system_msg}")
+        print(f"\n--- Claude User ---\n{user_msg}", flush=True)
 
-        kwargs = dict(
-            model=cfg["model"],
-            messages=[
-                {"role": "system", "content": system_msg},
-                {"role": "user",   "content": user_msg},
-            ],
-            temperature=cfg.get("temperature", 0.5),
-            max_tokens=min(1024, total_chars * 3),
-        )
-
-        response_text = None
-        waits = [60, 90, 180]
-        for attempt in range(len(waits) + 1):
-            try:
-                resp = client.chat.complete(**kwargs)
-                time.sleep(0.5)
-                response_text = _extract_text(resp.choices[0].message.content).strip()
-                break
-            except Exception as e:
-                if ("429" in str(e) or "rate" in str(e).lower()) and attempt < len(waits):
-                    print(f"  ⚠ Rate Limit – warte {waits[attempt]}s...", flush=True)
-                    time.sleep(waits[attempt])
-                else:
-                    print(f"  ⚠ Mistral Fehler (Batch {batch_num}): {e}")
-                    break
+        try:
+            response_text = ask_claude(system_msg, user_msg)
+        except ClaudeError as e:
+            print(f"  ⚠ Batch {batch_num}: {e}")
+            response_text = None
 
         if response_text:
-            print(f"\n--- Mistral Response ---\n{response_text}", flush=True)
+            print(f"\n--- Claude Response ---\n{response_text}", flush=True)
             for line in response_text.split("\n"):
                 m = re.match(r'^\[(\d+)\]\s*(.+)$', line.strip())
                 if m:
@@ -585,7 +479,7 @@ def _interactive_menu(idx: int, raw: bytes, orig_audio: bytes, max_bytes: int,
     print(f"  [1] Text manuell eingeben + Edge-TTS")
     print(f"  [2] Dauer-Reduktion (ffmpeg)")
     if de_text:
-        print(f"  [3] Auto-Kürzung (DE-Text → Mistral → Edge-TTS)")
+        print(f"  [3] Auto-Kürzung (DE-Text → Claude → Edge-TTS)")
     print()
     print(f"  Auto → Option {'3' if de_text else '2'} nach 3 Min")
     print(f"{'='*60}")
@@ -620,7 +514,7 @@ def _interactive_menu(idx: int, raw: bytes, orig_audio: bytes, max_bytes: int,
         return (result, "truncated") if result else (orig_audio, "original (passt nicht)")
 
     elif choice == '3' and de_text:
-        print(f"  → Option 3: DE-Text → Mistral → Edge-TTS...")
+        print(f"  → Option 3: DE-Text → Claude → Edge-TTS...")
         result = _retranslate(de_text, len(raw), max_bytes, voice, lang)
         if result and len(result) <= max_bytes:
             print(f"    ✓ Retranslated → {len(result):,} B")
@@ -858,16 +752,16 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
     # ── Batch-Retranslation (Pipeline-Modus) ──────────────────────────────────
     if pending_retranslate:
         print(f"\n  Batch-Retranslation: {len(pending_retranslate)} Einträge...", flush=True)
-        translations = _batch_retranslate_mistral(pending_retranslate, lang)
+        translations = _batch_retranslate(pending_retranslate, lang)
 
         retranslated_ok = 0
         for item in pending_retranslate:
             fr_text = translations.get(item["idx"])
             if not fr_text:
-                log_entries[item["log_idx"]]["mistral_response"] = None
+                log_entries[item["log_idx"]]["retranslation"] = None
                 continue
 
-            log_entries[item["log_idx"]]["mistral_response"] = fr_text
+            log_entries[item["log_idx"]]["retranslation"] = fr_text
             print(f"\n  idx={item['idx']}: TTS \"{fr_text[:50]}{'...' if len(fr_text) > 50 else ''}\"",
                   flush=True)
             new_raw = _tts_to_ogg(fr_text, item["voice"], item["orig_len"])
@@ -970,10 +864,10 @@ def _write_log(output_gme: Path, input_gme: Path, lang: str, default_voice: str,
             f"{e['idx']:>5}  {e['method']:<22}  {e['orig_bytes']:>8,}  "
             f"{e['new_bytes']:>8,}  {e['voice']:<35}  {e['stem']}"
         )
-        if e.get("mistral_response"):
-            lines.append(f"       → Mistral: \"{e['mistral_response'][:100]}\"")
-        elif "mistral_response" in e and e["mistral_response"] is None:
-            lines.append(f"       → Mistral: (fehlgeschlagen)")
+        if e.get("retranslation"):
+            lines.append(f"       → Claude: \"{e['retranslation'][:100]}\"")
+        elif "retranslation" in e and e["retranslation"] is None:
+            lines.append(f"       → Claude: (fehlgeschlagen)")
     lines += [
         "",
         "Methoden-Zusammenfassung:",
@@ -1036,7 +930,7 @@ if __name__ == "__main__":
             "Audio-Anpassung:\n"
             "  Kürzer als Original    → Null-Padding\n"
             "  Bis --max-diff zu groß → atempo (kein Input)\n"
-            "  Über --max-diff        → Menü: [1] manuell [2] ffmpeg [3] Mistral\n"
+            "  Über --max-diff        → Menü: [1] manuell [2] ffmpeg [3] Claude\n"
             "                          (3 Min Timeout → automatisch)\n"
             "\n"
             "Sprachen: fr ch vo by nd\n"

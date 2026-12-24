@@ -7,9 +7,9 @@ Wird von gme_patch.py aufgerufen, wenn ein übersetztes OGG mehr als
 
 Optionen im interaktiven Menü:
   [1] Beide Dateien anhören + kürzeren deutschen Text eingeben
-      → Mistral → Edge-TTS → neues Audio
+      → Claude → Edge-TTS → neues Audio
   [2] Dauer-Reduktion (ffmpeg -t, Audio wird am Ende abgeschnitten)
-  [3] Automatische Kürzung (STT → Mistral kürzt Text → Edge-TTS)
+  [3] Automatische Kürzung (STT → Claude kürzt Text → Edge-TTS)
       ← wird nach 3 Minuten automatisch gewählt
 
 Verwendung als Modul:
@@ -21,25 +21,26 @@ Verwendung als CLI:
          --voice fr-FR-HenriNeural --lang fr
 
 Voraussetzungen:
-  pip install mistralai edge-tts emoji python-dotenv
+  pip install edge-tts emoji python-dotenv
   pip install faster-whisper          (für Option 3: Auto-Kürzung)
   ffmpeg + ffplay + ffprobe im PATH
-  MISTRAL_API_KEY in .env oder Umgebungsvariable
+  Claude Code installiert und angemeldet (Befehl `claude`)
 """
 
 import os
 import re
 import sys
-import time
 import asyncio
 import subprocess
 import tempfile
 import threading
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # claude_cli.py liegt im Hauptordner
+from claude_cli import ClaudeError, ask_claude
+
 try:
     import emoji
-    from mistralai import Mistral
     import edge_tts
     from dotenv import load_dotenv
     load_dotenv()
@@ -61,8 +62,6 @@ LANG_CONFIG = {
             "fr-FR-RemyMultilingualNeural",
             "fr-FR-VivienneMultilingualNeural",
         ],
-        "model": "mistral-medium-latest",
-        "temperature": 0.8,
         "stt_lang": "fr",
         "system_prompt": (
             "Tu es un traducteur pour livres enfants. "
@@ -82,8 +81,6 @@ LANG_CONFIG = {
             "de-CH-LeniNeural",
             "de-AT-JonasNeural",
         ],
-        "model": "mistral-medium-latest",
-        "temperature": 0.3,
         "stt_lang": "de",
         "system_prompt": (
             "Übersetze die folgenden Tiptoi-Sätze in natürliches Schweizerdeutsch "
@@ -155,51 +152,26 @@ def _input_with_timeout(prompt: str, timeout: int = TIMEOUT_SECONDS) -> str | No
     return result[0]
 
 
-# ─── Mistral API ─────────────────────────────────────────────────────────────
+# ─── Übersetzung (claude -p) ─────────────────────────────────────────────────
 
-def _mistral_call(text: str, system_prompt: str, lang: str = "fr") -> str | None:
-    api_key = os.getenv("MISTRAL_API_KEY")
-    if not api_key:
-        print("  ⚠ MISTRAL_API_KEY fehlt")
+def _claude_call(text: str, system_prompt: str) -> str | None:
+    try:
+        return ask_claude(system_prompt, text)
+    except ClaudeError as e:
+        print(f"  ⚠ {e}")
         return None
 
+
+def _translate(text_de: str, lang: str = "fr") -> str | None:
     cfg = LANG_CONFIG.get(lang, LANG_CONFIG["fr"])
-    client = Mistral(api_key=api_key)
-    kwargs = dict(
-        model=cfg["model"],
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": text},
-        ],
-    )
-    if cfg.get("temperature") is not None:
-        kwargs["temperature"] = cfg["temperature"]
-
-    waits = [60, 90, 180]
-    for attempt in range(len(waits) + 1):
-        try:
-            resp = client.chat.complete(**kwargs)
-            return resp.choices[0].message.content.strip()
-        except Exception as e:
-            if ("429" in str(e) or "rate" in str(e).lower()) and attempt < len(waits):
-                print(f"    ⚠ Rate Limit #{attempt+1} – warte {waits[attempt]}s", flush=True)
-                time.sleep(waits[attempt])
-            else:
-                print(f"  ⚠ Mistral-Fehler: {e}")
-                return None
-    return None
-
-
-def _translate_mistral(text_de: str, lang: str = "fr") -> str | None:
-    cfg = LANG_CONFIG.get(lang, LANG_CONFIG["fr"])
-    result = _mistral_call(text_de, cfg["system_prompt"], lang)
+    result = _claude_call(text_de, cfg["system_prompt"])
     return _clean_translation(result) if result else None
 
 
-def _shorten_mistral(text: str, max_chars: int, lang: str = "fr") -> str | None:
+def _shorten(text: str, max_chars: int, lang: str = "fr") -> str | None:
     cfg = LANG_CONFIG.get(lang, LANG_CONFIG["fr"])
     prompt = cfg["shorten_prompt"].format(max_chars=max_chars)
-    result = _mistral_call(text, prompt, lang)
+    result = _claude_call(text, prompt)
     return _clean_translation(result) if result else None
 
 
@@ -343,7 +315,7 @@ def _compress_with_atempo(raw: bytes, target_len: int) -> bytes | None:
     return None
 
 
-# ─── Option 3: Auto-Kürzung (STT → Mistral → TTS) ──────────────────────────
+# ─── Option 3: Auto-Kürzung (STT → Claude → TTS) ──────────────────────────
 
 def _auto_shorten(new_ogg_bytes: bytes, max_bytes: int,
                   voice: str, lang: str = "fr") -> bytes | None:
@@ -361,8 +333,8 @@ def _auto_shorten(new_ogg_bytes: bytes, max_bytes: int,
     max_chars = max(int(len(text) * ratio * 0.80), 10)
     print(f"    Ziel: ~{max_chars} Zeichen (Original: {len(text)} Zeichen)")
 
-    print(f"    Mistral kürzt Text...", flush=True)
-    shortened = _shorten_mistral(text, max_chars, lang)
+    print(f"    Claude kürzt Text...", flush=True)
+    shortened = _shorten(text, max_chars, lang)
     if not shortened:
         return None
 
@@ -392,7 +364,7 @@ def retranslate(
     """Interaktive Nachbesserung. Gibt OGG-Bytes mit exakt max_bytes zurück."""
     if not _DEPS_OK:
         print(f"  ⚠ Fehlende Abhängigkeit: {_DEPS_ERR}")
-        print(f"    pip install mistralai edge-tts emoji python-dotenv")
+        print(f"    pip install edge-tts emoji python-dotenv")
         print(f"  → Fallback: Dauer-Reduktion")
         return _truncate_ogg_safe(new_ogg_bytes, max_bytes)
 
@@ -406,7 +378,7 @@ def retranslate(
     print(f"")
     print(f"  [1] Beide anhören + kürzeren Text eingeben")
     print(f"  [2] Dauer-Reduktion (ffmpeg)")
-    print(f"  [3] Auto-Kürzung (STT → Mistral kürzt → Edge-TTS)")
+    print(f"  [3] Auto-Kürzung (STT → Claude kürzt → Edge-TTS)")
     print(f"")
     print(f"  Auto → Option 3 nach {TIMEOUT_SECONDS // 60} Min")
     print(f"{'='*60}")
@@ -436,7 +408,7 @@ def retranslate(
         print()
         new_text_de = _input_with_timeout("  Neuer deutscher Text (kürzer): ")
         if new_text_de and new_text_de.strip():
-            translated = _translate_mistral(new_text_de.strip(), lang)
+            translated = _translate(new_text_de.strip(), lang)
             if translated:
                 print(f"  Übersetzung: {translated}")
                 new_raw = _text_to_ogg_bytes(translated, voice)
@@ -477,7 +449,7 @@ if __name__ == "__main__":
             "Optionen im interaktiven Menü:\n"
             "  [1] Beide anhören + kürzeren Text eingeben\n"
             "  [2] Dauer-Reduktion (ffmpeg)\n"
-            "  [3] Auto-Kürzung: STT → Mistral kürzt → Edge-TTS\n"
+            "  [3] Auto-Kürzung: STT → Claude kürzt → Edge-TTS\n"
             "      (automatisch nach 3 Minuten)"
         ),
     )
@@ -495,7 +467,7 @@ if __name__ == "__main__":
 
     if not _DEPS_OK:
         print(f"Fehlende Abhängigkeit: {_DEPS_ERR}")
-        print("  pip install mistralai edge-tts emoji python-dotenv")
+        print("  pip install edge-tts emoji python-dotenv")
         sys.exit(1)
 
     orig_bytes = Path(args.original_ogg).read_bytes()
