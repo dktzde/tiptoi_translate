@@ -19,6 +19,7 @@
 - `sprecher.py`: Stimmabdruck und Tonhöhe messen, Textblöcke vergleichen, `speakers.json` schreiben
 - `gme_pruefen.py`: gepackte GME byteweise gegen das Original prüfen
 - `emulator_test.py` + `emulator_einrichten.sh`: GME auf dem emulierten Stift ([tt-emu](https://github.com/nomeata/tt-emu)) antippen
+- `texte.py export` meldet Spuren, deren Text Whisper vermutlich erfunden hat (Zeitstempel weit hinter dem Spurende, z.B. Buzzer)
 - Geänderte Übersetzungen oder Stimmen verwerfen die alte Vertonung der betroffenen Spur, Textnummern bleiben bei erneutem Export stabil
 - `tttool_bauen.sh` + `tttool_binaries.patch`: tttool aus dem Quellcode mit Spiel-Unterstützung bauen
 

@@ -31,7 +31,7 @@ def export(buch: str) -> None:
     from pipeline import _find_resume
     out = ROOT / "04_translated" / buch
     out.mkdir(parents=True, exist_ok=True)
-    texte, leer, fehlt = {}, 0, []
+    texte, leer, fehlt, erfunden = {}, 0, [], []
     for ogg in sorted((ROOT / "02_unpacked" / buch / "media").glob("*.ogg"), key=nummer):
         f = _find_resume(ROOT / "03_transcripts" / buch, ogg.stem, ".txt")
         if f is None:
@@ -44,6 +44,12 @@ def export(buch: str) -> None:
         t = texte.setdefault(de, {"ids": [], "d": 1e9})
         t["ids"].append(nummer(ogg))
         t["d"] = min(t["d"], sf.info(str(ogg)).duration)
+        # Whisper hört Sprache weit über das Ende der Spur hinaus → Text ist meist erfunden (z.B. Buzzer)
+        ts = _find_resume(ROOT / "03_transcripts" / buch, ogg.stem, "_ts.json")
+        if ts is not None:
+            z = json.loads(ts.read_text(encoding="utf-8"))
+            if z["end"] > 1.5 * z["duration"] + 1:
+                erfunden.append((nummer(ogg), de[:60]))
     alt = {}
     if (out / "texte.json").exists():
         alt = {x["de"]: x["nr"] for x in json.loads((out / "texte.json").read_text(encoding="utf-8"))}
@@ -60,6 +66,10 @@ def export(buch: str) -> None:
         "".join(f"{x['nr']}\t{x['d']:.1f}\t{x['de']}\n" for x in liste), encoding="utf-8")
     print(f"{len(liste)} Texte für {sum(len(x['ids']) for x in liste)} Spuren, {leer} ohne Sprache,"
           f" ohne Transkript: {fehlt or 'keine'}\n→ {out / 'texte.tsv'}")
+    if erfunden:
+        print("Vermutlich Geräusch statt Sprache, anhören und mit '-' übersetzen:")
+        for nr, de in erfunden:
+            print(f"  Spur {nr}: {de}")
 
 
 def importieren(buch: str, lang: str, write: bool) -> None:
