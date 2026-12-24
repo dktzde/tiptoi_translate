@@ -38,7 +38,7 @@ If it stops, run the same command again: finished steps are skipped.
 | 5 | Convert to the pen's audio format | ffmpeg |
 | 6 | Pack the new GME file | see "Which way to pack" |
 
-**Translation** uses your Claude Code login, no API key needed. Run `claude` once and log in.
+**Translation** uses your Claude Code login, no API key needed. Run `claude` once and log in (older installation: `claude update`).
 For another model put `TIPTOI_CLAUDE_MODEL=opus` into `.env` (default: `sonnet`).
 
 **Transcription without a GPU** is slow. Without `--offline` the script stops after unpacking and explains how to use the

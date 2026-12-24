@@ -37,7 +37,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # claude_cli.py liegt im Hauptordner
-from claude_cli import ClaudeError, ask_claude
+from claude_cli import ClaudeBlocked, ClaudeError, ask_claude
 
 
 # ─── Sprachkonfiguration ─────────────────────────────────────────────────────
@@ -426,10 +426,11 @@ def _batch_retranslate(
               flush=True)
 
         # User-Nachricht mit nummerierten Einträgen + Zeichenziel
-        lines = []
+        lines, targets = [], []
         for n, entry in enumerate(batch, 1):
             target_pct = min(0.90, max(0.65, (entry["orig_len"] / entry["new_len"]) * 4.0))
             target_chars = max(10, int(len(entry["de_text"]) * target_pct))
+            targets.append(target_chars)
             lines.append(f"[{n}] (Ziel: ~{target_chars} Zeichen) {entry['de_text']}")
         user_msg = "\n".join(lines)
 
@@ -438,6 +439,8 @@ def _batch_retranslate(
 
         try:
             response_text = ask_claude(system_msg, user_msg)
+        except ClaudeBlocked:
+            raise   # Kontingent leer o.ä.: abbrechen, statt gekürzten Ton als fertig auszugeben
         except ClaudeError as e:
             print(f"  ⚠ Batch {batch_num}: {e}")
             response_text = None
@@ -451,6 +454,9 @@ def _batch_retranslate(
                     text = m.group(2).strip()
                     if 1 <= n <= len(batch):
                         results[batch[n - 1]["idx"]] = text
+            for entry, target_chars in zip(batch, targets):   # in der Antwort vergessene einzeln nachholen
+                if not results.get(entry["idx"]):
+                    results[entry["idx"]] = _shorten_translate(entry["de_text"], target_chars, lang)
         else:
             print(f"  ⚠ Batch {batch_num}: kein Ergebnis")
             for entry in batch:
@@ -918,7 +924,7 @@ if __name__ == "__main__":
         sys.exit(0)
 
     parser = argparse.ArgumentParser(
-        description="GME Audio-Patcher v9 – Binary-Patch, shift=0",
+        description="GME Audio-Patcher v12 – Binary-Patch, shift=0",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Beispiele:\n"

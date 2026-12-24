@@ -35,6 +35,7 @@ __pycache__/
 *.sh
 !06_output/*.sh
 !colab_sync.sh
+!tiptoi.sh
 
 # ── Logs und temporäre Dateien ────────────────────────────────────
 *.log

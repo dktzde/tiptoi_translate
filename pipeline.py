@@ -43,7 +43,7 @@ import emoji
 import edge_tts
 from faster_whisper import WhisperModel
 
-from claude_cli import ask_claude
+from claude_cli import ClaudeError, ClaudeTruncated, ask_claude
 
 load_dotenv()
 
@@ -540,7 +540,10 @@ def translate_batch(
             f"Antworte exakt in diesem Format – behalte die Marker <<<N>>> bei:\n\n{numbered}"
         )
 
-        result = ask_claude(system_prompt, user_msg)
+        try:
+            result = ask_claude(system_prompt, user_msg)
+        except ClaudeTruncated:
+            result = ""   # zu lange Antwort → unten einzeln übersetzen
 
         # ─── Antwort parsen ───────────────────────────────────────────────────
         antworten = {int(n): a.strip() for n, a in re.findall(r"<<<(\d+)>>>(.*?)(?=<<<\d+>>>|\Z)", result, re.S)}
@@ -1084,7 +1087,10 @@ def main():
         help="Zufällige Pausen zwischen TTS-Anfragen überspringen (Standard: an). --no-fast-tts aktiviert die Pausen.",
     )
     args = parser.parse_args()
-    asyncio.run(run(Path(args.gme), args.language, args.voice, args.whisper_model, args.limit, args.skip_assemble, args.offline, args.use_patcher, args.use_patcher_sl, args.min_k, args.fast_tts))
+    try:
+        asyncio.run(run(Path(args.gme), args.language, args.voice, args.whisper_model, args.limit, args.skip_assemble, args.offline, args.use_patcher, args.use_patcher_sl, args.min_k, args.fast_tts))
+    except ClaudeError as e:
+        sys.exit(f"\n✗ Übersetzung abgebrochen: {e}\n  Später denselben Befehl erneut starten, fertige Schritte werden übersprungen.")
 
 
 if __name__ == "__main__":

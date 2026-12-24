@@ -20,8 +20,20 @@ WAITS   = (10, 30, 60)   # Sekunden Pause vor den Wiederholungen
 TIMEOUT = 600            # Sekunden pro Anfrage
 
 
+# Meldungen, bei denen Wiederholen nichts bringt
+BLOCKED = ("login", "log in", "limit reached", "usage limit", "hit your", "unknown option", "unknown argument")
+
+
 class ClaudeError(RuntimeError):
-    """claude -p fehlt, ist nicht angemeldet oder hat keine Antwort geliefert."""
+    """claude -p hat keine brauchbare Antwort geliefert."""
+
+
+class ClaudeBlocked(ClaudeError):
+    """Weitere Aufrufe sind zwecklos: claude fehlt, ist veraltet, nicht angemeldet oder das Kontingent ist leer."""
+
+
+class ClaudeTruncated(ClaudeError):
+    """Die Antwort war zu lang und wurde abgeschnitten."""
 
 
 def _call(cmd: list[str], text: str) -> str:
@@ -33,27 +45,36 @@ def _call(cmd: list[str], text: str) -> str:
         data = json.loads(p.stdout)
     except json.JSONDecodeError:
         data = {}
-    answer = (data.get("result") or "").strip()
-    if p.returncode != 0 or data.get("is_error") or not answer:
-        raise ClaudeError(answer or p.stderr.strip()[-300:] or f"keine Antwort (Exit-Code {p.returncode})")
+    if not isinstance(data, dict):
+        data = {}
+    answer = str(data.get("result") or "").strip()
     if data.get("stop_reason") == "max_tokens":
-        raise ClaudeError("Antwort abgeschnitten")
+        raise ClaudeTruncated("Antwort abgeschnitten")
+    if p.returncode != 0 or data.get("is_error") or not answer:
+        errors = data.get("errors") or []
+        errors = "; ".join(map(str, errors)) if isinstance(errors, list) else str(errors)
+        raise ClaudeError(answer or errors or p.stderr.strip()[-300:] or f"keine Antwort (Exit-Code {p.returncode})")
     return answer
 
 
 def ask_claude(system_prompt: str, text: str) -> str:
-    """Schickt text an Claude und gibt die Antwort zurück. Wirft ClaudeError, wenn es endgültig nicht klappt."""
+    """Schickt text an Claude und gibt die Antwort zurück. Wirft ClaudeError, wenn es endgültig nicht klappt,
+    ClaudeBlocked, wenn auch alle weiteren Anfragen scheitern würden."""
     exe = shutil.which("claude")
     if not exe:
-        raise ClaudeError("Befehl `claude` nicht gefunden – Claude Code installieren und einmal anmelden")
-    cmd = [exe, "-p", "--model", os.getenv("TIPTOI_CLAUDE_MODEL") or "sonnet", "--tools", "", "--safe-mode",
+        raise ClaudeBlocked("Befehl `claude` nicht gefunden – Claude Code installieren und einmal anmelden")
+    cmd = [os.path.abspath(exe), "-p", "--model", os.getenv("TIPTOI_CLAUDE_MODEL") or "sonnet", "--tools", "", "--safe-mode",
            "--no-session-persistence", "--output-format", "json", "--system-prompt", system_prompt]
     for wait in (*WAITS, None):
         try:
             return _call(cmd, text)
+        except ClaudeTruncated:
+            raise
         except (ClaudeError, subprocess.TimeoutExpired) as e:
-            msg = str(e).lower()
-            if wait is None or any(s in msg for s in ("login", "log in", "limit reached", "usage limit", "hit your")):
+            if any(s in str(e).lower() for s in BLOCKED):
+                hint = " – bitte `claude update` ausführen" if "unknown" in str(e).lower() else ""
+                raise ClaudeBlocked(f"claude -p: {e}{hint}") from e
+            if wait is None:
                 raise ClaudeError(f"claude -p: {e}") from e
             print(f"  ⚠ claude -p: {e} – neuer Versuch in {wait}s", flush=True)
             time.sleep(wait)

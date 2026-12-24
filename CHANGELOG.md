@@ -7,7 +7,9 @@
 - `pipeline.py`, `gme_patch_same_lenght.py` (v12) und `retranslate_oversized.py` nutzen es, `mistralai` und
   `MISTRAL_API_KEY` entfallen
 - Sind alle Texte schon übersetzt, braucht die Pipeline keinen Übersetzungsdienst mehr
-- Ist das Kontingent aufgebraucht, bricht der Lauf sofort mit Meldung ab; ein neuer Start setzt dort fort
+- Ist das Kontingent aufgebraucht, `claude` nicht angemeldet oder veraltet, bricht der Lauf sofort mit Meldung ab
+  (auch beim Packen, statt gekürzten Ton als fertig auszugeben); ein neuer Start setzt dort fort
+- `tiptoi.sh` liegt jetzt im Repo
 - `BATCH_MAX_CHARS` 1600 → 6000: weniger Aufrufe
 - README neu geschrieben (kürzer, Schnellstart zuerst), Stimmentabellen nach `docs/voices.md`
 - Backup: `backup/pipeline_v41.py`
