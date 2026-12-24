@@ -9,6 +9,7 @@
 - Sind alle Texte schon übersetzt, braucht die Pipeline keinen Übersetzungsdienst mehr
 - Ist das Kontingent aufgebraucht, bricht der Lauf sofort mit Meldung ab; ein neuer Start setzt dort fort
 - `BATCH_MAX_CHARS` 1600 → 6000: weniger Aufrufe
+- README neu geschrieben (kürzer, Schnellstart zuerst), Stimmentabellen nach `docs/voices.md`
 - Backup: `backup/pipeline_v41.py`
 
 ## pipeline.py v41 – 2026-12-24
