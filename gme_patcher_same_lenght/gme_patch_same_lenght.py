@@ -1,5 +1,5 @@
 """
-gme_patch_same_lenght.py v10 – GME Audio-Patcher (Binary-Patch, shift=0)
+gme_patch_same_lenght.py v11 – GME Audio-Patcher (Binary-Patch, shift=0)
 =========================================================================
 Ersetzt Audio in GME direkt im Binary. Jedes Ersatz-Audio wird auf exakt
 die Originalgröße gebracht (Padding oder Kompression). shift ist immer 0,
@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -217,135 +218,87 @@ def xor_codec(audio: bytes, xor: int) -> bytes:
 
 # ─── Audio-Längenanpassung ────────────────────────────────────────────────────
 
-def _shrink_ogg(raw: bytes, max_bytes: int) -> bytes | None:
-    """atempo-Kompression (iterativ). Gibt None zurück wenn >2x nötig."""
-    base_ratio = len(raw) / max_bytes
-    if base_ratio > 2.0:
-        return None
-
-    for extra in [0.0, 0.15, 0.3, 0.5]:
-        ratio = base_ratio + extra
-        if ratio > 2.0:
-            break
-        with tempfile.TemporaryDirectory() as tmp:
-            in_path = os.path.join(tmp, "in.ogg")
-            out_path = os.path.join(tmp, "out.ogg")
-            Path(in_path).write_bytes(raw)
-            try:
-                subprocess.run(
-                    ["ffmpeg", "-y", "-i", in_path,
-                     "-filter:a", f"atempo={ratio:.4f}",
-                     "-c:a", "libvorbis", "-ac", "1", "-ar", "22050",
-                     "-q:a", "4", out_path],
-                    capture_output=True, timeout=30)
-                result = Path(out_path).read_bytes()
-                if len(result) <= max_bytes:
-                    return result + b'\x00' * (max_bytes - len(result))
-            except Exception:
-                continue
-    return None
+# Stufen von gut nach klein. libvorbis kann bei 22050 Hz mono nicht unter ~16 kbps
+# (Abbruch mit leerer Datei), und q=-1 wird größer als q=0 – beides deshalb nicht enthalten.
+QUALITY_STEPS = [["-q:a", "3"], ["-q:a", "2"], ["-q:a", "1"], ["-q:a", "0"],
+                 ["-b:a", "20k"], ["-b:a", "16k"]]
+BASE_SPEED = 1.1   # edge-tts spricht langsam → immer zuerst 10% schneller
+MAX_SPEED  = 2.0
+FIT_WORKERS = 3
 
 
-def _apply_speed(raw: bytes, factor: float) -> bytes | None:
-    """Beschleunigt OGG um den angegebenen Faktor (z.B. 1.1 = 10% schneller).
-
-    Reduziert Dateigröße proportional zur Beschleunigung (~10% kleiner bei factor=1.1).
-    Keine Qualitätsveränderung – nur kürzere Dauer. Gibt None zurück bei Fehler.
-    """
+def _encode(raw: bytes, codec_args: list[str], speed: float = 1.0,
+            duration: float | None = None) -> bytes | None:
+    """Kodiert nach OGG Vorbis (mono, 22050 Hz). None bei jedem Fehler – nie leere Daten."""
     with tempfile.TemporaryDirectory() as tmp:
         in_path = os.path.join(tmp, "in.ogg")
         out_path = os.path.join(tmp, "out.ogg")
         Path(in_path).write_bytes(raw)
+        cmd = ["ffmpeg", "-y", "-i", in_path]
+        if duration is not None:
+            cmd += ["-t", f"{duration:.3f}"]
+        if speed != 1.0:
+            cmd += ["-filter:a", f"atempo={speed:.4f}"]
+        cmd += ["-c:a", "libvorbis", "-ac", "1", "-ar", "22050", *codec_args, out_path]
         try:
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", in_path,
-                 "-filter:a", f"atempo={factor:.4f}",
-                 "-c:a", "libvorbis", "-ac", "1", "-ar", "22050",
-                 "-q:a", "4", out_path],
-                capture_output=True, timeout=30)
+            proc = subprocess.run(cmd, capture_output=True, timeout=60)
             result = Path(out_path).read_bytes()
-            return result if result else None
-        except Exception:
+        except (OSError, subprocess.TimeoutExpired):
             return None
+    if proc.returncode != 0 or not result.startswith(b"OggS"):
+        return None
+    return result
 
 
-def _reencode_lower_quality(raw: bytes, max_bytes: int) -> tuple[bytes | None, bytes | None]:
-    """Recodiert OGG mit schrittweise sinkender Qualität (q=3 → -1).
+def _fit_to_size(raw: bytes, max_bytes: int) -> tuple[bytes | None, str]:
+    """Bringt OGG auf ≤ max_bytes: 10% schneller → Qualität senken → stärker beschleunigen.
 
-    Gleiche Dauer, kein Inhaltsverlust – nur geringere Bitrate.
-
-    Returns:
-        (fitted, min_quality)
-        - fitted:      erstes Ergebnis ≤ max_bytes (mit Padding), oder None
-        - min_quality: kleinstes erreichtes Ergebnis (q=-1, ohne Padding), oder None
-                       Kann größer als max_bytes sein → als Basis für atempo nutzbar.
+    Jede Stufe kodiert direkt aus raw (kein mehrfacher Qualitätsverlust).
+    Returns: (Audio ohne Padding, Methode) oder (None, "") wenn selbst 2x nicht reicht.
     """
-    fitted = None
-    min_quality = None
-    with tempfile.TemporaryDirectory() as tmp:
-        in_path = os.path.join(tmp, "in.ogg")
-        out_path = os.path.join(tmp, "out.ogg")
-        Path(in_path).write_bytes(raw)
+    result = _encode(raw, ["-q:a", "4"], BASE_SPEED)
+    if result and len(result) <= max_bytes:
+        return result, "speed10"
 
-        # Phase 1: Vorbis-Qualitätsstufen q=3 → -1 (~45 kbps minimum)
-        for q in [3, 2, 1, 0, -1]:
-            try:
-                subprocess.run(
-                    ["ffmpeg", "-y", "-i", in_path,
-                     "-c:a", "libvorbis", "-ac", "1", "-ar", "22050",
-                     "-q:a", str(q), out_path],
-                    capture_output=True, timeout=30)
-                result = Path(out_path).read_bytes()
-                if q == -1:
-                    min_quality = result
-                if fitted is None and len(result) <= max_bytes:
-                    fitted = result + b'\x00' * (max_bytes - len(result))
-            except Exception:
-                continue
+    smallest = None
+    smallest_args = None
+    for args in QUALITY_STEPS:
+        result = _encode(raw, args, BASE_SPEED)
+        if result is None:
+            continue
+        if len(result) <= max_bytes:
+            return result, "quality"
+        if smallest is None or len(result) < smallest:
+            smallest, smallest_args = len(result), args
 
-        # Phase 2: Explizite niedrige Bitraten (unter q=-1, bis ~8 kbps)
-        # Vorbis bei 8k: ~5× kleiner als q=-1, Sprachverständlichkeit bleibt gut
-        for bitrate in ["24k", "16k", "12k", "8k"]:
-            try:
-                subprocess.run(
-                    ["ffmpeg", "-y", "-i", in_path,
-                     "-c:a", "libvorbis", "-ac", "1", "-ar", "22050",
-                     "-b:a", bitrate, out_path],
-                    capture_output=True, timeout=30)
-                result = Path(out_path).read_bytes()
-                min_quality = result  # letzte Stufe ist kleinste
-                if fitted is None and len(result) <= max_bytes:
-                    fitted = result + b'\x00' * (max_bytes - len(result))
-            except Exception:
-                continue
-
-    return fitted, min_quality
+    if smallest is None:
+        return None, ""
+    speed = BASE_SPEED * smallest / max_bytes
+    while speed <= MAX_SPEED:
+        result = _encode(raw, smallest_args, speed)
+        if result and len(result) <= max_bytes:
+            return result, f"quality+atempo x{speed:.2f}"
+        speed *= 1.03
+    return None, ""
 
 
-def _truncate_ogg_inline(raw: bytes, max_bytes: int) -> bytes:
-    """Dauer-Reduktion via ffmpeg -t. Fallback wenn Retranslation nicht möglich."""
-    with tempfile.TemporaryDirectory() as tmp:
-        in_p = os.path.join(tmp, "in.ogg")
-        out_p = os.path.join(tmp, "out.ogg")
-        Path(in_p).write_bytes(raw)
-        try:
-            probe = subprocess.run(
-                ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
-                 "-of", "default=noprint_wrappers=1:nokey=1", in_p],
-                capture_output=True, text=True, timeout=10)
-            dur = float(probe.stdout.strip())
-            target_dur = dur * (max_bytes / len(raw)) * 0.90
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", in_p, "-t", f"{target_dur:.3f}",
-                 "-c:a", "libvorbis", "-ac", "1", "-ar", "22050",
-                 "-q:a", "4", out_p],
-                capture_output=True, timeout=30)
-            result = Path(out_p).read_bytes()
-            if len(result) <= max_bytes:
-                return result + b'\x00' * (max_bytes - len(result))
-        except Exception as e:
-            print(f"    ⚠ ffmpeg Fallback fehlgeschlagen: {e}")
-    return raw[:max_bytes]
+def _truncate_ogg_inline(raw: bytes, max_bytes: int) -> bytes | None:
+    """Kürzt die Dauer (Ende fehlt). Letzter Ausweg. None wenn auch das nicht passt."""
+    try:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", "-i", "pipe:0"],
+            input=raw, capture_output=True, timeout=10)
+        dur = float(probe.stdout.strip() or 0) or len(raw) / 4000
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        dur = len(raw) / 4000
+    target = dur * max_bytes / len(raw)
+    for args in (["-q:a", "4"], ["-b:a", "16k"]):
+        for factor in (0.9, 0.7, 0.5, 0.3):
+            result = _encode(raw, args, duration=target * factor)
+            if result and len(result) <= max_bytes:
+                return result
+    return None
 
 
 # ─── Transkript-Suche ─────────────────────────────────────────────────────────
@@ -662,7 +615,7 @@ def _interactive_menu(idx: int, raw: bytes, orig_audio: bytes, max_bytes: int,
                 print(f"    ✓ Manuell → {len(result):,} B")
                 return result, "manual"
         print(f"    → Fallback: Dauer-Reduktion")
-        result = _truncate_ogg_inline(raw, max_bytes)
+        result = _truncate_ogg_inline(raw, max_bytes) or orig_audio
         return result, "truncated"
 
     elif choice == '3' and de_text:
@@ -673,19 +626,19 @@ def _interactive_menu(idx: int, raw: bytes, orig_audio: bytes, max_bytes: int,
             return result, "retranslated"
         elif result:
             # Ergebnis noch zu groß → atempo
-            shrunk = _shrink_ogg(result, max_bytes)
+            shrunk, _ = _fit_to_size(result, max_bytes)
             if shrunk:
                 print(f"    ✓ Retranslated + atempo → {len(shrunk):,} B")
                 return shrunk, "retranslated+atempo"
-            result = _truncate_ogg_inline(result, max_bytes)
+            result = _truncate_ogg_inline(result, max_bytes) or orig_audio
             return result, "retranslated+truncated"
         print(f"    ⚠ Retranslation fehlgeschlagen → Dauer-Reduktion")
-        result = _truncate_ogg_inline(raw, max_bytes)
+        result = _truncate_ogg_inline(raw, max_bytes) or orig_audio
         return result, "truncated"
 
     else:
         print(f"  → Option 2: Dauer-Reduktion...")
-        result = _truncate_ogg_inline(raw, max_bytes)
+        result = _truncate_ogg_inline(raw, max_bytes) or orig_audio
         return result, "truncated"
 
 
@@ -800,6 +753,14 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
 
     canonical_audio: dict[int, bytes] = {}
 
+    # Zu große Audios vorab parallel anpassen (ffmpeg läuft in eigenen Prozessen)
+    pool = ThreadPoolExecutor(FIT_WORKERS)
+    fits = {}
+    for i, (orig_off, orig_len) in enumerate(entries):
+        if offset_to_canonical[orig_off] == i and i in file_index \
+                and file_index[i].stat().st_size > orig_len:
+            fits[i] = pool.submit(_fit_to_size, file_index[i].read_bytes(), orig_len)
+
     for i, (orig_off, orig_len) in enumerate(entries):
         canonical = offset_to_canonical[orig_off]
         if canonical in canonical_audio:
@@ -817,36 +778,13 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
                 print(f"  idx={i}: {over:+,} B ({over_pct:.0%}) [{file_voice.split('-')[2]}]",
                       flush=True)
 
-                # Schritt 0: 10% Beschleunigung (edge-tts spricht zu langsam)
-                raw_fast = _apply_speed(raw, 1.1)
-                if raw_fast:
-                    if len(raw_fast) <= orig_len:
-                        raw = raw_fast
-                        method = "speed10"
-                        print(f"    ✓ speed10 → {len(raw_fast):,} B", flush=True)
-                    else:
-                        raw = raw_fast  # kleinere Basis für nachfolgende Schritte
-
-                if method == "ok":
-                    # Schritt 1: Qualitätsreduktion (gleiche Dauer)
-                    quality_fitted, quality_min = _reencode_lower_quality(raw, orig_len)
-                    if quality_fitted:
-                        raw = quality_fitted
-                        method = "quality"
-                        print(f"    ✓ quality → {len(raw):,} B", flush=True)
-                    else:
-                        # Schritt 2: atempo – auf minimaler Qualitätsbasis wenn möglich
-                        # (kleinere Eingabe → atempo bewältigt auch >2x-Fälle)
-                        atempo_input = (quality_min
-                                        if quality_min and len(quality_min) < len(raw)
-                                        else raw)
-                        shrunk = _shrink_ogg(atempo_input, orig_len)
-                        if shrunk:
-                            raw = shrunk
-                            method = "quality+atempo" if atempo_input is quality_min else "atempo"
-                            print(f"    ✓ {method} → {len(raw):,} B", flush=True)
-
-                if method not in ("speed10", "atempo", "quality", "quality+atempo"):
+                fitted, fit_method = fits[canonical].result()
+                if fitted:
+                    raw = fitted
+                    method = fit_method
+                    print(f"    ✓ {method} → {len(raw):,} B", flush=True)
+                else:
+                    orig_audio_bytes = xor_codec(data[orig_off:orig_off + orig_len], xor)
                     # quality, quality+atempo und atempo haben alle nicht geholfen
                     if max_diff == float('inf'):
                         # Pipeline-Modus: für Batch-Retranslation vormerken
@@ -866,14 +804,14 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
                         else:
                             print(f"    → kein Transkript → Dauer-Reduktion", flush=True)
                         raw = _truncate_ogg_inline(raw, orig_len)
-                        method = "truncated"  # Platzhalter, wird nach Batch ggf. ersetzt
+                        method = "truncated" if raw else "original (passt nicht)"
+                        raw = raw or orig_audio_bytes  # Platzhalter, wird nach Batch ggf. ersetzt
                     elif over_pct > max_diff:
                         # Über Schwelle → interaktives Menü
                         de_text = None
                         if transcripts_dir:
                             de_text = _find_transcript(file_stem, transcripts_dir)
 
-                        orig_audio_bytes = xor_codec(data[orig_off:orig_off + orig_len], xor)
                         raw, method = _interactive_menu(
                             idx=i, raw=raw, orig_audio=orig_audio_bytes,
                             max_bytes=orig_len, voice=file_voice, lang=lang,
@@ -883,7 +821,8 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
                         # Unter Schwelle → ffmpeg Kürzung
                         print(f"    → Dauer-Reduktion (unter {diff_display})", flush=True)
                         raw = _truncate_ogg_inline(raw, orig_len)
-                        method = "truncated"
+                        method = "truncated" if raw else "original (passt nicht)"
+                        raw = raw or orig_audio_bytes
 
                 resized += 1
 
@@ -929,30 +868,16 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
                 print(f"  ⚠ TTS fehlgeschlagen → bleibt truncated")
                 continue
 
-            # speed10 → quality → quality+atempo → truncated
-            new_method = "retranslated"
-            new_bytes = None
-
-            raw_fast = _apply_speed(new_raw, 1.1)
-            if raw_fast and len(raw_fast) <= item["orig_len"]:
-                new_bytes = raw_fast
-                new_method = "retranslated+speed10"
+            if len(new_raw) <= item["orig_len"]:
+                new_bytes, new_method = new_raw, "retranslated"
             else:
-                working = raw_fast if raw_fast and len(raw_fast) < len(new_raw) else new_raw
-                quality_fitted, quality_min = _reencode_lower_quality(working, item["orig_len"])
-                if quality_fitted:
-                    new_bytes = quality_fitted
-                    new_method = "retranslated+quality"
-                else:
-                    atempo_input = (quality_min if quality_min and len(quality_min) < len(working)
-                                    else working)
-                    shrunk = _shrink_ogg(atempo_input, item["orig_len"])
-                    if shrunk:
-                        new_bytes = shrunk
-                        new_method = "retranslated+quality+atempo"
-                    else:
-                        new_bytes = _truncate_ogg_inline(new_raw, item["orig_len"])
-                        new_method = "retranslated+truncated"
+                new_bytes, fit_method = _fit_to_size(new_raw, item["orig_len"])
+                new_method = f"retranslated+{fit_method}"
+                if not new_bytes:
+                    new_bytes = _truncate_ogg_inline(new_raw, item["orig_len"])
+                    new_method = "retranslated+truncated"
+                if not new_bytes:
+                    continue
 
             if len(new_bytes) < item["orig_len"]:
                 new_bytes = new_bytes + b'\x00' * (item["orig_len"] - len(new_bytes))
@@ -966,57 +891,34 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
 
         print(f"\n  Batch fertig: {retranslated_ok}/{len(pending_retranslate)} erfolgreich", flush=True)
 
+    pool.shutdown()
+
+    # ── Endkontrolle: nie leere oder kaputte Spuren schreiben ──
+    for i, (orig_off, orig_len) in enumerate(entries):
+        if offset_to_canonical[orig_off] != i or orig_len == 0:
+            continue
+        original = xor_codec(data[orig_off:orig_off + orig_len], xor)
+        if canonical_audio[i][:4] != original[:4]:
+            print(f"  ⚠ idx={i}: Audio ungültig → Original bleibt erhalten", flush=True)
+            canonical_audio[i] = original
+            for entry in log_entries:
+                if entry["idx"] == i:
+                    entry["method"] = "original (ungültig)"
+
     # ── Neue GME zusammenbauen ──
-    result = bytearray(data[:first_audio_offset])
+    # Jede Spur wird genau an ihren Originalplatz geschrieben. Tabellen, Lücken und Spieldaten
+    # bleiben dadurch Byte für Byte erhalten, egal in welcher Reihenfolge die Spuren liegen.
+    result = bytearray(data[:orig_file_size - 4])
+    for i, (orig_off, orig_len) in enumerate(entries):
+        if offset_to_canonical[orig_off] != i or orig_len == 0:
+            continue
+        new_audio = canonical_audio[i]
+        if len(new_audio) != orig_len:
+            raise ValueError(f"idx={i}: {len(new_audio)} statt {orig_len} Bytes")
+        result[orig_off:orig_off + orig_len] = xor_codec(new_audio, xor)
 
-    new_offset_map: dict[int, int] = {}
-    for i, (orig_off, _) in enumerate(entries):
-        canonical = offset_to_canonical[orig_off]
-        if canonical not in new_offset_map:
-            new_offset_map[canonical] = len(result)
-            result.extend(xor_codec(canonical_audio[canonical], xor))
-
-    new_audio_end = len(result)
-    shift = new_audio_end - last_audio_end
-
-    if shift != 0:
-        print(f"WARNUNG: shift={shift:+,} B (erwartet: 0)")
-
-    if post_audio:
-        result.extend(post_audio)
-
-    # Audio-Tabellen aktualisieren
-    for i, (orig_off, _) in enumerate(entries):
-        canonical = offset_to_canonical[orig_off]
-        new_off = new_offset_map[canonical]
-        new_len = len(canonical_audio[canonical])
-        pos = table_offset + i * 8
-        w32(result, pos, new_off)
-        w32(result, pos + 4, new_len)
-
-    add_table_off = r32(bytes(result), 0x0060)
-    if 0 < add_table_off < first_audio_offset and add_table_off != table_offset:
-        add_first_val = r32(bytes(result), add_table_off)
-        if add_first_val == first_audio_offset:
-            add_count = (add_first_val - add_table_off) // 8
-            if add_count == len(entries):
-                for i, (orig_off, _) in enumerate(entries):
-                    canonical = offset_to_canonical[orig_off]
-                    pos = add_table_off + i * 8
-                    w32(result, pos, new_offset_map[canonical])
-                    w32(result, pos + 4, len(canonical_audio[canonical]))
-                print(f"Zusatz-Tabelle: 0x{add_table_off:08X} aktualisiert")
-
-    if post_audio and shift != 0:
-        ptr_lo, ptr_hi = last_audio_end, orig_file_size - 4
-        updated = 0
-        for rs, re_ in [(0, first_audio_offset), (new_audio_end, len(result))]:
-            for off in range(rs, re_ - 3, 4):
-                val = r32(bytes(result), off)
-                if ptr_lo <= val <= ptr_hi:
-                    w32(result, off, val + shift)
-                    updated += 1
-        print(f"Zeiger verschoben: {updated} (shift={shift:+,} B)")
+    shift = len(result) + 4 - orig_file_size
+    new_audio_end = last_audio_end + shift
 
     checksum = sum(result) & 0xFFFFFFFF
     result.extend(struct.pack('<I', checksum))

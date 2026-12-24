@@ -1,5 +1,80 @@
 # Changelog – pipeline.py / Skripte / Notebooks
 
+## pipeline.py v41 – 2026-12-24
+### Schnellere Vertonung, bessere Qualität bei gleicher Länge, Mix-Fehler behoben
+- MP3s werden mit `--fast-tts` parallel erzeugt (`TTS_PARALLEL = 4`)
+- MP3s entstehen als `.part` und werden erst fertig umbenannt: ein Abbruch hinterlässt keine halbe Datei,
+  die beim Fortsetzen als fertig gilt
+- `TTS_TRIM_FILTER`: Stille am Rand entfernt, Pausen auf 0,45 s begrenzt → spart im Beispiel 30 % der Dauer,
+  dadurch weniger Qualitätsverlust mit `--use-patcher-sl`
+- **Bug:** War vor *und* nach der Sprache ein Geräusch, landete statt der übersetzten Stimme das komplette
+  Original im Mix (falscher ffmpeg-Eingang)
+- Geräusch am Ende wird erst ab 1,2 s übernommen (`NOISE_TAIL_MIN_SEC`), kürzere Reste waren meist
+  abgeschnittene deutsche Wörter
+- Backup: `backup/pipeline_v40.py`
+
+## tools/ – 2026-12-24
+- `texte.py`: Texte als Liste ausgeben, Übersetzung ohne Mistral prüfen und einlesen
+- `sprecher.py`: Stimmabdruck und Tonhöhe messen, Textblöcke vergleichen, `speakers.json` schreiben
+- `gme_pruefen.py`: gepackte GME byteweise gegen das Original prüfen
+- `emulator_test.py` + `emulator_einrichten.sh`: GME auf dem emulierten Stift ([tt-emu](https://github.com/nomeata/tt-emu)) antippen
+- `tttool_bauen.sh` + `tttool_binaries.patch`: tttool aus dem Quellcode mit Spiel-Unterstützung bauen
+
+## repack_tttool.py v1 – 2026-12-24 (experimentell)
+- Baut eine GME mit tttool aus dem neuesten Quellcode (master 2026-07-20 + Branch `binaries`) komplett neu,
+  Spuren dürfen beliebig lang sein
+- `extra-media` erzwingt die Originalnummerierung der Tonspuren, weil eingebettete Programme feste Nummern nutzen
+- Gegenprobe vor dem Schreiben: Skripte, Spiele, Programme und Tonspuren müssen identisch zurückkommen
+- Trägt nach, was tttool nicht schreibt: Tontabelle der Spiele (0x60), Wiederholungs-Flags (0x8C), Sondercodes (0x94).
+  Ohne sie startet das Spielprogramm im Emulator nicht
+- Setzt standardmäßig keine Sprachkennung: der Stift lehnt fremde Kennungen ab
+
+## gme_patch_same_lenght.py v11 – 2026-12-24
+### Stumme Spuren behoben
+- Nicht passende Spuren wurden mit Nullen gefüllt statt gekürzt, siehe `gme_patcher_same_lenght/CHANGELOG.md`
+- Spuren werden an ihren Originalplatz geschrieben, Tabellen und Spieldaten bleiben byteidentisch
+- Betroffen: `WWW_Flughafen_ch_sl_v37.gme` (82 Spuren), `Mein_Woerter-Bilderbuch_Unterwegs_ch_sl_v36.gme` (26) → neu packen
+- Backup: `gme_patcher_same_lenght/backup/gme_patch_same_lenght_v10.py`
+
+## pipeline.py v40 – 2026-12-24
+### Tonspuren aus der zweiten Audiotabelle werden mitübersetzt
+- **Bug:** GME-Dateien haben zwei Audiotabellen, `tttool media` liefert nur die erste. Weichen Einträge
+  der zweiten ab, blieben diese Spuren unbemerkt deutsch (z.B. Steuerungskarten-Erklärung in Quiz Tier-Rekorde)
+- **Fix:** `extract_second_table()` legt sie als `{buch}_{N+i}.ogg` ab; `gme_patch_same_lenght.py`
+  (`--use-patcher-sl`) ersetzt sie dann automatisch
+- Betroffen im Bestand: LSW_Uhr_und_Zeit (4), Mein_Woerter-Bilderbuch_Unterwegs (2), Uhr_und_Zeit_pid_alt (4)
+- Neue Bücher: Unsere_Reise_um_die_Welt (3), Quiz_Tierrekorde (2)
+- Backup: `backup/pipeline_v39.py`
+
+## colab_pipeline v24 – 2026-12-24
+### Ohne Google Drive, ohne Eingaben, mehrere Bücher pro Lauf
+- GMEs kommen direkt vom Ravensburger-CDN, OGG-Extraktion in Python (byteidentisch zu `tttool media`), inkl. 2. Audiotabelle
+- Kein `drive.mount()` und kein rclone nötig; Ergebnis-ZIPs per Browser-Download
+- Sprecheranzahl automatisch (bester Vorschlag ≥ `MIN_K`) statt `input()`
+- **Bug:** Whisper-Fehler wurden als leeres Transkript gespeichert → jetzt Abbruch mit Resume
+- Audio wird mit `soundfile` dekodiert: aktuelles PyAV in Colab ist inkompatibel zu `faster-whisper` (`metadata_errors`)
+- `libcublas.so.12` wird nachinstalliert und vorgeladen (Colab hat jetzt CUDA 13), Whisper-Schnelltest vor dem Lauf
+- Abbruch nach 5 Whisper-Fehlern ohne Erfolg
+- `colab_pipeline_example.ipynb` und README (EN/FR/DE) angepasst
+- Backup: `backup/colab_pipeline_v24.ipynb`
+
+## Umgebung – 2026-12-24
+- `.venv` zeigt auf Python 3.13 von `uv` (System-Python ist jetzt 3.14, Pakete waren unsichtbar)
+- `edge-tts` 7.2.7 → 7.4.2 (alte Version bekam HTTP 403)
+- `requirements.txt`: `emoji` + `numpy` ergänzt, ungültige `torch --index-url`-Zeile korrigiert, `mistralai<2`
+- Backup: `backup/requirements_pre_v40.txt`, `backup/pyvenv.cfg.pre_uv313`
+
+## pipeline.py v39 – 2026-12-24
+### Versionsnummer angeglichen + Timestamp-Resume
+- **Bug:** `_get_speech_timing()` suchte `_ts.json` nur mit exakter `PIPELINE_VERSION` – nach jedem
+  Versionssprung wurden vorhandene Colab-Timestamps ignoriert (kein Geräusch-Mix)
+- **Fix:** Suche über `_find_resume()` – findet Timestamps ab `MIN_RESUME_VERSION` (v29), neueste zuerst
+- `PIPELINE_VERSION` `v37` → `v39`: war bei v38 (503-Retry) nicht erhöht worden, daher tragen
+  Ausgaben des v38-Codes noch `_v37` im Dateinamen
+- `BATCH_MAX_CHARS` 1300 → 1600 (bisher undokumentierte Änderung)
+- `analyze_speakers.py` aus dem Hauptordner entfernt (ungenutzt, liegt in `backup/`)
+- Backup: `backup/pipeline_v38_pre_v39.py`
+
 ## colab_pipeline v23 – 2026-03-28
 ### GPU-Typ automatische Erkennung
 - `GPU_TYPE = 'T4'` (hartkodiert) ersetzt durch `_detect_gpu_type()` Funktion

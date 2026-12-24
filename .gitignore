@@ -41,3 +41,7 @@ __pycache__/
 ram_usage.csv
 .claude/
 colab_pipeline_v*.ipynb
+
+# ── Werkzeuge ─────────────────────────────────────────────────────
+!tools/*.sh
+.emuvenv/

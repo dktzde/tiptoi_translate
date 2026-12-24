@@ -37,10 +37,12 @@ there instead of minutes. The finished TXT transcripts are placed back into
 `03_transcripts/`; all other steps run locally.
 
 ```
-Local PC:  unpack GME → zip OGGs → upload
-Colab:     unzip OGGs → Whisper large-v3-turbo → zip TXTs → download
-Local PC:  unzip TXTs → translate → TTS → pack GME
+Colab:     fetch GME → extract OGGs → speakers + Whisper large-v3-turbo → ZIP download
+Local PC:  unzip TXTs into 03_transcripts/ → translate → TTS → pack GME
 ```
+
+Notebook v24 (`colab_pipeline_example.ipynb`) needs no Google Drive: set `BOOKS`
+(file names from the Ravensburger CDN), `VERSION` and your `HF_TOKEN`, then run all cells.
 
 ### Workflow (6 steps)
 
@@ -55,7 +57,7 @@ Local PC:  unzip TXTs → translate → TTS → pack GME
 
 ### Requirements
 
-- Python 3.13+
+- Python 3.13 (e.g. `uv python install 3.13`)
 - ffmpeg 7.1+ (`sudo apt install ffmpeg`)
 - tttool 1.11 at `~/.local/bin/tttool`
   → Download: https://github.com/entropia/tip-toi-reveng/releases
@@ -78,7 +80,19 @@ cp .env.example .env && nano .env   # MISTRAL_API_KEY=your_key_here
 ./tiptoi.sh 01_input/book.gme --language vo            # Vogtlandish
 ./tiptoi.sh 01_input/book.gme --language nd            # Low German
 ./tiptoi.sh 01_input/book.gme --use-patcher            # binary patch (experimental)
+./tiptoi.sh 01_input/book.gme --use-patcher-sl         # same-length patch, keeps games intact
 ./tiptoi.sh 01_input/book.gme --limit 10               # test run (first 10 files)
+```
+
+**Books with games:** use `--use-patcher-sl`. File size, tables and embedded programs stay byte-identical,
+only the audio is replaced.
+
+**Experimental alternative:** `repack_tttool.py` rebuilds the whole GME, so audio may have any length.
+It needs a tttool built from source (`master` merged with the `binaries` branch of
+[tip-toi-reveng](https://github.com/entropia/tip-toi-reveng)); release 1.11 cannot write games and programs. `tools/tttool_bauen.sh` builds it (Docker).
+
+```bash
+python repack_tttool.py 01_input/book.gme 05_tts_output/book/fr 06_output/book_fr_tttool.gme
 ```
 
 The finished file ends up in `06_output/book_fr.gme` (or `_ch`, `_vo`, `_by`, `_nd`).
@@ -225,6 +239,9 @@ heures pour un livre typique (1 000–2 000 fichiers OGG).
 ~1–2 s par fichier avec `large-v3-turbo`). Les TXT reviennent dans `03_transcripts/` ;
 tout le reste tourne en local.
 
+Le notebook v24 (`colab_pipeline_example.ipynb`) n'a plus besoin de Google Drive : renseigner
+`BOOKS`, `VERSION` et `HF_TOKEN`, puis exécuter toutes les cellules.
+
 ### Workflow (6 étapes)
 
 | Étape | Description | Outil |
@@ -245,8 +262,13 @@ tout le reste tourne en local.
 ./tiptoi.sh 01_input/livre.gme --language vo           # vogtlandais
 ./tiptoi.sh 01_input/livre.gme --language nd           # bas allemand
 ./tiptoi.sh 01_input/livre.gme --use-patcher           # patch binaire (expérimental)
+./tiptoi.sh 01_input/livre.gme --use-patcher-sl        # patch à taille constante, préserve les jeux
 ./tiptoi.sh 01_input/livre.gme --limit 10              # test (10 premiers fichiers)
 ```
+
+**Livres avec jeux :** utiliser `--use-patcher-sl`. La taille, les tables et les programmes intégrés restent
+identiques, seul l'audio change. **Alternative expérimentale :** `repack_tttool.py` reconstruit tout le GME
+(longueur audio libre), avec un tttool compilé depuis les sources (`master` + branche `binaries`, voir `tools/tttool_bauen.sh`).
 
 ### Note sur les dialectes
 
@@ -300,6 +322,9 @@ Mein PC hat keine GPU. Whisper läuft auf CPU, was für ein typisches Buch
 ~1–2 Sekunden pro Datei mit `large-v3-turbo`). Die TXTs kommen zurück
 in `03_transcripts/`; alle anderen Schritte laufen lokal.
 
+Notebook v24 (`colab_pipeline_example.ipynb`) braucht kein Google Drive mehr: `BOOKS`
+(Dateinamen vom Ravensburger-CDN), `VERSION` und `HF_TOKEN` eintragen, alle Zellen ausführen.
+
 ### Workflow (6 Schritte)
 
 | Schritt | Beschreibung | Tool |
@@ -328,8 +353,15 @@ cp .env.example .env && nano .env   # MISTRAL_API_KEY=dein_key_hier
 ./tiptoi.sh 01_input/buch.gme --language vo            # Vogtländisch
 ./tiptoi.sh 01_input/buch.gme --language nd            # Plattdeutsch
 ./tiptoi.sh 01_input/buch.gme --use-patcher            # Binary-Patch (experimentell)
+./tiptoi.sh 01_input/buch.gme --use-patcher-sl         # Patch mit gleicher Länge, Spiele bleiben erhalten
 ./tiptoi.sh 01_input/buch.gme --limit 10               # Testlauf (erste 10 Dateien)
 ```
+
+**Bücher mit Spielen:** `--use-patcher-sl` verwenden. Dateigröße, Tabellen und eingebettete Programme bleiben
+byteidentisch, nur der Ton wird ersetzt. **Experimentelle Alternative:** `repack_tttool.py` baut die GME komplett
+neu (Tonlänge beliebig) und braucht ein selbst gebautes tttool (`master` + Branch `binaries` von tip-toi-reveng);
+Release 1.11 kann Spiele und Programme nicht schreiben. `tools/tttool_bauen.sh` baut es (Docker).
+Weitere Werkzeuge (Sprecher bestimmen, GME prüfen, Stift-Emulator) liegen in `tools/`, die Hilfe steht im Dateikopf.
 
 Die fertige Datei liegt in `06_output/buch_fr.gme` (bzw. `_ch`, `_vo`, `_by`, `_nd`).
 Resume funktioniert automatisch — denselben Befehl einfach erneut ausführen.

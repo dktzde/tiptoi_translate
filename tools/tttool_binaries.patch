@@ -1,0 +1,448 @@
+diff --git a/cabal.project.freeze b/cabal.project.freeze
+index fcf926f..9487778 100644
+--- a/cabal.project.freeze
++++ b/cabal.project.freeze
+@@ -40,7 +40,7 @@ constraints: any.HPDF ==1.4.10,
+              any.filepath ==1.4.2.2,
+              any.foldable1-classes-compat ==0.1,
+              any.generically ==0.1.1,
+-             any.ghc-bignum ==1.3,
++             any.ghc-bignum ==1.2,
+              any.ghc-boot-th ==9.2.8,
+              any.ghc-prim ==0.8.0,
+              any.hashable ==1.4.2.0,
+diff --git a/src/BinaryPath.hs b/src/BinaryPath.hs
+new file mode 100644
+index 0000000..46353e9
+--- /dev/null
++++ b/src/BinaryPath.hs
+@@ -0,0 +1,25 @@
++{-# LANGUAGE RecordWildCards #-}
++module BinaryPath where
++
++import Types
++import Text.Printf
++import qualified Data.ByteString.Lazy.Char8 as BC
++
++-- This is used by Commands and Yaml handling, hence its own module 
++
++defaultBinariesPath :: String
++defaultBinariesPath = "binaries"
++
++binariesWithPath :: String -> String -> Binaries -> [(String, BC.ByteString)]
++binariesWithPath directory subdir binaries = map f binaries
++  where
++    f (desc, binary) = (printf "%s/%s/%s" directory subdir (BC.unpack desc), binary)
++
++allBinariesWithPath :: String -> TipToiFile -> [(String, BC.ByteString)]
++allBinariesWithPath directory (TipToiFile {..}) =
++    binariesWithPath directory "games3201"  ttBinaryGames3201 ++
++    binariesWithPath directory "games3202N" ttBinaryGames3202N ++
++    binariesWithPath directory "games3203L" ttBinaryGames3203L ++
++    binariesWithPath directory "main3201"   ttBinaryMain3201 ++
++    binariesWithPath directory "main3202N"  ttBinaryMain3202N ++
++    binariesWithPath directory "main3203L"  ttBinaryMain3203L
+diff --git a/src/Commands.hs b/src/Commands.hs
+index f437e33..890c7db 100644
+--- a/src/Commands.hs
++++ b/src/Commands.hs
+@@ -36,6 +36,7 @@ import OidTableSVG
+ import Utils
+ import TipToiYaml
+ import Lint
++import BinaryPath
+ 
+ -- Main commands
+ 
+@@ -58,27 +59,21 @@ dumpAudioTo directory file = do
+ 
+ dumpBinariesTo :: FilePath -> FilePath -> IO ()
+ dumpBinariesTo directory file = do
+-    (TipToiFile {..},_) <- parseTipToiFile <$> B.readFile file
++    (tt,_) <- parseTipToiFile <$> B.readFile file
+ 
+-    let binaries =
+-            map (1,) ttBinaries1 ++
+-            map (2,) ttBinaries2 ++
+-            map (3,) ttBinaries3 ++
+-            map (4,) ttBinaries4 ++
+-            map (5,) ttBinaries5 ++
+-            map (6,) ttBinaries6
++    let binaries = allBinariesWithPath directory tt
+ 
+     printf "Binary Table entries: %d\n" (length binaries)
+ 
+     createDirectoryIfMissing False directory
+-    forM_ binaries $ \(n,(desc,binary)) -> do
+-        let filename = printf "%s/%d_%s" directory (n::Int) (BC.unpack desc)
++    forM_ binaries $ \(filename, binary) -> do
++        createDirectoryIfMissing False (takeDirectory filename)
+         if B.null binary
+         then do
+             printf "Skipping empty file %s...\n" filename
+         else do
+             B.writeFile filename binary
+-            printf "Dumped binary %s from block %d as %s\n" (BC.unpack desc) n filename
++            printf "Dumped binary %s\n" filename
+ 
+ dumpScripts :: Conf -> Bool -> Maybe Int -> FilePath -> IO ()
+ dumpScripts conf raw sel file = do
+@@ -119,13 +114,13 @@ dumpInfo conf file = do
+     printf "Audio table entries: %d\n" (length ttAudioFiles)
+     printf "Audio table copy: %s\n" (show ttAudioFilesDoubles)
+     printf "Binary tables entries: %d/%d/%d\n"
+-        (length ttBinaries1)
+-        (length ttBinaries2)
+-        (length ttBinaries6)
+-    printf "Single binary table entries: %d/%d/%d\n"
+-        (length ttBinaries3)
+-        (length ttBinaries4)
+-        (length ttBinaries5)
++        (length ttBinaryGames3201)
++        (length ttBinaryGames3202N)
++        (length ttBinaryGames3203L)
++    printf "Main binary table entries: %d/%d/%d\n"
++        (length ttBinaryMain3201)
++        (length ttBinaryMain3202N)
++        (length ttBinaryMain3203L)
+     for_ ttSpecialOIDs $ \(oid1, oid2) ->
+         printf "Special OIDs: %d, %d\n" oid1 oid2
+     printf "Checksum found 0x%08X, calculated 0x%08X\n" ttChecksum ttChecksumCalc
+diff --git a/src/GMEParser.hs b/src/GMEParser.hs
+index f3b0e9b..9fecca2 100644
+--- a/src/GMEParser.hs
++++ b/src/GMEParser.hs
+@@ -289,7 +289,7 @@ getBinaries :: SGet [(B.ByteString, B.ByteString)]
+ getBinaries = do
+     n <- getWord16
+     _ <- getBS 14 -- padding
+-    forM [0..n - 1] $ \n -> do
++    replicateM (fromIntegral n) $ do
+         offset <- getWord32
+         length <- getWord32
+         desc <- getBS 8
+@@ -479,18 +479,18 @@ getTipToiFile = getSegAt 0x00 "Header" $ do
+     -- One flag per media file; the pen consults it when playing a sample to suppress
+     -- playing the same one twice in a row (the firmware calls it "VoiceNumberNeedRep").
+     ttMediaFlags <- maybeIndirection "Mediaflags" (getMediaFlags (length ttAudioFiles))
+-    ttBinaries1 <- fromMaybe [] <$> maybeIndirection "Binaries 1" getBinaries
++    ttBinaryGames3201 <- fromMaybe [] <$> maybeIndirection "Binary games 3201" getBinaries
+     ttSpecialOIDs <- maybeIndirection "special symbols" getSpecials
+-    ttBinaries2 <- fromMaybe [] <$> maybeIndirection "Binaries 2" getBinaries
++    ttBinaryGames3202N <- fromMaybe [] <$> maybeIndirection "Binary games 3202N" getBinaries
+ 
+     jumpTo 0x00A0
+-    ttBinaries3 <- fromMaybe [] <$> maybeIndirection "Single binary 1" getBinaries
++    ttBinaryMain3201 <- fromMaybe [] <$> maybeIndirection "Main binary 3201" getBinaries
+     getWord32 --ignored
+-    ttBinaries4 <- fromMaybe [] <$> maybeIndirection "Single binary 2" getBinaries
++    ttBinaryMain3202N <- fromMaybe [] <$> maybeIndirection "Main binary 3202N" getBinaries
+ 
+     jumpTo 0x00C8
+-    ttBinaries5 <- fromMaybe [] <$> maybeIndirection "Single binary 3" getBinaries
+-    ttBinaries6 <- fromMaybe [] <$> maybeIndirection "Binaries 3" getBinaries
++    ttBinaryMain3203L <- fromMaybe [] <$> maybeIndirection "Main binary 3203L" getBinaries
++    ttBinaryGames3203L <- fromMaybe [] <$> maybeIndirection "Binary games 3203L" getBinaries
+ 
+     ttChecksum <- getChecksum
+     ttChecksumCalc <- calcChecksum
+diff --git a/src/GMEWriter.hs b/src/GMEWriter.hs
+index 9069cad..776b1b1 100644
+--- a/src/GMEWriter.hs
++++ b/src/GMEWriter.hs
+@@ -108,8 +108,17 @@ putTipToiFile (TipToiFile {..}) = mdo
+     -- table at 0x0004), so assembled files with games may need it; see GME-Format.md.
+     seek 0x0071 -- Just to be safe
+     putWord32 ipllo
+-    seek 0x0094
++    seek 0x0090
++    putWord32 binsg3201
+     putWord32 sso
++    putWord32 binsg3202N
++    putWord32 0
++    putWord32 binsm3201
++    putWord32 (if null ttBinaryMain3201 && null ttBinaryMain3202N && null ttBinaryMain3203L then 0 else 1)
++    putWord32 binsm3202N
++    seek 0x00C8
++    putWord32 binsm3203L
++    putWord32 binsg3203L
+     seek 0x0200 -- Just to be safe
+     sto <- getAddress $ putScriptTable ttScripts
+     -- The timer script (the GME's "additional script table") has the format of a play
+@@ -120,8 +129,15 @@ putTipToiFile (TipToiFile {..}) = mdo
+     mft <- getAddress $ putAudioTable ttAudioXor ttAudioFiles
+     ipllo <- getAddress $ putPlayListList ttWelcome
+     sso <- getAddress $ putSpecialSymbols ttSpecialOIDs
++    binsm3201  <- putBinaries ttBinaryMain3201
++    binsm3202N <- putBinaries ttBinaryMain3202N
++    binsm3203L <- putBinaries ttBinaryMain3203L
++    binsg3201  <- putBinaries ttBinaryGames3201
++    binsg3202N <- putBinaries ttBinaryGames3202N
++    binsg3203L <- putBinaries ttBinaryGames3203L
+     return ()
+ 
++
+ putGameTable :: [Game] -> SPut
+ putGameTable games = putOffsets putWord32 $ map putGame games
+ 
+@@ -387,6 +403,21 @@ putAudioTable x as = mapFstMapSnd
+                (getAddress (putBS (cypher x a)))
+     | a <- as ]
+ 
++-- Puts binaries and returns address (0 if no binaries present)
++putBinaries :: Binaries -> SPutM Word32
++putBinaries [] = return 0
++putBinaries bs = getAddress $ do
++  putWord16 (fromIntegral (length bs))
++  putBS $ B.replicate 14 0
++  mapFstMapSnd 
++    [ FunSplit (\o -> do
++                  putWord32 o
++                  putWord32 (fromIntegral (B.length bin))
++                  putBS (B.take 8 (desc <> B.replicate 8 0))
++               )
++               (getAddress (putBS bin))
++    | (desc, bin) <- bs ]
++
+ putSpecialSymbols :: Maybe (Word16, Word16) -> SPut
+ putSpecialSymbols Nothing =
+     replicateM_ 20 $ putWord16 0
+diff --git a/src/TipToiYaml.hs b/src/TipToiYaml.hs
+index 473b0c2..18527a6 100644
+--- a/src/TipToiYaml.hs
++++ b/src/TipToiYaml.hs
+@@ -52,6 +52,7 @@ import PrettyPrint
+ import OneLineParser
+ import Utils
+ import TipToiYamlAux
++import BinaryPath
+ 
+ data TipToiYAML = TipToiYAML
+     { ttyScripts     :: M.Map String (OptArray String)
+@@ -66,6 +67,8 @@ data TipToiYAML = TipToiYAML
+     , ttyLanguage    :: Maybe Language
+     , ttyGames       :: Maybe [GameYaml]
+     , ttyTimer       :: Maybe (OptArray String)
++    , ttyBinaries    :: Maybe BinariesYaml
++    , ttyExtra_Media  :: Maybe String
+     , ttyReplay      :: Maybe Word16
+     , ttyStop        :: Maybe Word16
+     }
+@@ -83,6 +86,16 @@ data SpeakSpec = SpeakSpec
+     , ssSpeak    :: M.Map String String
+     }
+ 
++data BinariesYaml = BinariesYaml
++    { bsyMain3201   :: Maybe (OptArray String)
++    , bsyMain3202N  :: Maybe (OptArray String)
++    , bsyMain3203L  :: Maybe (OptArray String)
++    , bsyGames3201  :: Maybe (OptArray String)
++    , bsyGames3202N :: Maybe (OptArray String)
++    , bsyGames3203L :: Maybe (OptArray String)
++    }
++    deriving Generic
++
+ instance FromJSON SpeakSpec where
+     parseJSON v = do
+         m <- parseJSON v
+@@ -309,6 +322,11 @@ instance FromJSON TipToiCodesYAML where
+ instance ToJSON TipToiCodesYAML where
+     toJSON = genericToJSON tipToiYamlOptions
+     toEncoding = genericToEncoding tipToiYamlOptions
++instance FromJSON BinariesYaml where
++    parseJSON = genericParseJSON tipToiYamlOptions
++instance ToJSON BinariesYaml where
++    toJSON = genericToJSON tipToiYamlOptions
++    toEncoding = genericToEncoding tipToiYamlOptions
+ 
+ 
+ tt2ttYaml :: String -> TipToiFile -> TipToiYAML
+@@ -329,7 +347,24 @@ tt2ttYaml path TipToiFile{..} = TipToiYAML
+     , ttyTimer = OptArray <$> list2Maybe (map exportLine ttTimerScript)
+     , ttyReplay = fmap fst ttSpecialOIDs
+     , ttyStop = fmap snd ttSpecialOIDs
++    , ttyBinaries = binaries2Maybe $ BinariesYaml
++      { bsyGames3201   = bins "games3201"  ttBinaryGames3201
++      , bsyGames3202N  = bins "games3202N" ttBinaryGames3202N
++      , bsyGames3203L  = bins "games3203L" ttBinaryGames3203L
++      , bsyMain3201    = bins "main3201"   ttBinaryMain3201
++      , bsyMain3202N   = bins "main3202N"  ttBinaryMain3202N
++      , bsyMain3203L   = bins "main3203L"  ttBinaryMain3203L
++      }
++    , ttyExtra_Media = Nothing
+     }
++  where
++    bins g [] = Nothing
++    bins g bs = Just (OptArray (map fst (binariesWithPath defaultBinariesPath g bs)))
++    mkBinariesYaml (BinariesYaml Nothing Nothing Nothing Nothing Nothing Nothing) = Nothing
++    mkBinariesYaml by = Just by
++
++binaries2Maybe (BinariesYaml Nothing Nothing Nothing Nothing Nothing Nothing) = Nothing
++binaries2Maybe by = Just by
+ 
+ list2Maybe [] = Nothing
+ list2Maybe xs = Just xs
+@@ -799,11 +834,23 @@ recordFilename :: String -> WithFileNames Word16
+ recordFilename fn = WithFileNames (($ fn), (fn :))
+ 
+ resolveFileNames :: WithFileNames a -> (a, [String])
+-resolveFileNames (WithFileNames (r,fns)) = (r filename_lookup, filenames)
++resolveFileNames (WithFileNames (r,fns)) = (r filename_lookup, reverse filenames)
+   where
+-    filenames = S.toList $ S.fromList $ fns []
+-    filename_lookup = (M.fromList (zip filenames [0..]) M.!)
+-
++    filename_map :: M.Map String Word16
++    filenames :: [String] -- in reverse order of first appearance
++    (filename_map, filenames) = foldl' go (M.empty,[]) (fns [])
++      where
++        go (m,fns) f | f `M.member` m = (m, fns)
++                     | otherwise      = (M.insert f (fromIntegral (M.size m)) m, f:fns)
++    filename_lookup = (filename_map M.!)
++
++
++binaries2tt :: Maybe (OptArray String) -> IO Binaries
++binaries2tt Nothing = return []
++binaries2tt (Just (OptArray bs)) = forM bs $ \path -> do
++  bin <- readFile' path
++  let desc = BC.pack (take 8 (takeFileName path))
++  return (desc, bin)
+ 
+ ttYaml2tt :: Bool -> FilePath -> TipToiYAML -> TipToiCodesYAML -> IO (TipToiFile, TipToiCodesYAML)
+ ttYaml2tt no_date dir (TipToiYAML {..}) extCodes = do
+@@ -827,9 +874,12 @@ ttYaml2tt no_date dir (TipToiYAML {..}) extCodes = do
+         last = fst (M.findMax m)
+ 
+     welcome_names <- mapM (parseOneLine parsePlayList "welcome") (maybe [] unOptArray ttyWelcome)
++    extra_media_names <- maybe (pure []) (parseOneLine parsePlayList "extra_media") ttyExtra_Media
+ 
+ 
+-    let ((prescripts, welcome, games, timerPre), filenames) = resolveFileNames $
++    let (((prescripts, welcome, games, timerPre), _), filenames) = resolveFileNames $
++            (\em r -> (r, em)) <$>
++            traverse recordFilename extra_media_names <*> (
+             (,,,) <$>
+             for [first ..last] (\oid ->
+                 (oid ,) <$>
+@@ -847,7 +897,7 @@ ttYaml2tt no_date dir (TipToiYAML {..}) extCodes = do
+                 let d = printf "Timer line %d" i
+                     (l,s) = either error id $ parseOneLinePure parseLine d raw_line
+                 in l <$> traverse recordFilename s
+-            )
++            ))
+ 
+     preInitRegs <- M.fromList <$> parseOneLine parseInitRegs "init" (fromMaybe "" ttyInit)
+ 
+@@ -873,7 +923,6 @@ ttYaml2tt no_date dir (TipToiYAML {..}) extCodes = do
+ 
+     -- Check which files do not exist
+ 
+-
+     -- Not very nice, better to use something like Control.Applicative.Error if
+     -- it were in base, and not fixed to String.
+     files_with_errors <- forM filenames $ \fn -> case M.lookup fn ttySpeakMap of
+@@ -899,6 +948,14 @@ ttYaml2tt no_date dir (TipToiYAML {..}) extCodes = do
+         ([],files)  -> return files
+         (errors, _) -> putStr (unlines errors) >> exitFailure
+ 
++
++    ttBinaryGames3201  <- binaries2tt $ ttyBinaries >>= bsyGames3201
++    ttBinaryGames3202N <- binaries2tt $ ttyBinaries >>= bsyGames3202N
++    ttBinaryGames3203L <- binaries2tt $ ttyBinaries >>= bsyGames3203L
++    ttBinaryMain3201   <- binaries2tt $ ttyBinaries >>= bsyMain3201
++    ttBinaryMain3202N  <- binaries2tt $ ttyBinaries >>= bsyMain3202N
++    ttBinaryMain3203L  <- binaries2tt $ ttyBinaries >>= bsyMain3203L
++
+     comment <- case ttyComment of
+         Nothing -> return $ BC.pack $ "created with tttool version " ++ tttoolVersion
+         Just c | length c > maxCommentLength -> do
+@@ -924,12 +981,12 @@ ttYaml2tt no_date dir (TipToiYAML {..}) extCodes = do
+         , ttMediaFlags = Nothing
+         , ttChecksum = 0x00
+         , ttChecksumCalc = 0x00
+-        , ttBinaries1 = []
+-        , ttBinaries2 = []
+-        , ttBinaries3 = []
+-        , ttBinaries4 = []
+-        , ttBinaries5 = []
+-        , ttBinaries6 = []
++        , ttBinaryGames3201
++        , ttBinaryGames3202N
++        , ttBinaryGames3203L
++        , ttBinaryMain3201
++        , ttBinaryMain3202N
++        , ttBinaryMain3203L
+         , ttSpecialOIDs = Just
+             ( fromMaybe 0 (ttcReplay assignedCodes)
+             , fromMaybe 0 (ttcStop assignedCodes)
+@@ -1158,6 +1215,7 @@ writeTipToiYaml out tty =
+         , "timer"
+         , "language"
+         , "speak"
++        , "extra-media"
+         , "scriptcodes"
+         ]
+ 
+@@ -1223,6 +1281,8 @@ debugGame productID = do
+         , ttyLanguage = Nothing
+         , ttyGames = Nothing
+         , ttyTimer = Nothing
++        , ttyBinaries = Nothing
++        , ttyExtra_Media = Nothing
+         , ttyReplay = Nothing
+         , ttyStop = Nothing
+         }
+diff --git a/src/Types.hs b/src/Types.hs
+index 1360818..29cbe4f 100644
+--- a/src/Types.hs
++++ b/src/Types.hs
+@@ -92,6 +92,9 @@ type ProductID = Word32
+ 
+ data Similarity = Absent | Equal | Similar deriving (Show, Eq)
+ 
++type Binary = (B.ByteString, B.ByteString)
++type Binaries = [Binary]
++
+ data TipToiFile = TipToiFile
+     { ttProductId :: ProductID
+     , ttRawXor :: Word32
+@@ -110,12 +113,12 @@ data TipToiFile = TipToiFile
+     , ttAudioFilesDoubles :: Similarity
+     , ttAudioXor :: Word8
+     , ttMediaFlags :: Maybe [Word16]
+-    , ttBinaries1 :: [(B.ByteString, B.ByteString)]
+-    , ttBinaries2 :: [(B.ByteString, B.ByteString)]
+-    , ttBinaries3 :: [(B.ByteString, B.ByteString)]
+-    , ttBinaries4 :: [(B.ByteString, B.ByteString)]
+-    , ttBinaries5 :: [(B.ByteString, B.ByteString)]
+-    , ttBinaries6 :: [(B.ByteString, B.ByteString)]
++    , ttBinaryGames3201 :: Binaries
++    , ttBinaryGames3202N :: Binaries
++    , ttBinaryGames3203L :: Binaries
++    , ttBinaryMain3201 :: Binaries
++    , ttBinaryMain3202N :: Binaries
++    , ttBinaryMain3203L :: Binaries
+     , ttSpecialOIDs :: Maybe (Word16, Word16)
+     , ttChecksum :: Word32
+     , ttChecksumCalc :: Word32
+diff --git a/src/tttool.hs b/src/tttool.hs
+index 6a940c3..f150889 100644
+--- a/src/tttool.hs
++++ b/src/tttool.hs
+@@ -11,6 +11,7 @@ import Types
+ import RangeParser
+ import Commands
+ import Utils
++import BinaryPath
+ 
+ -- Parameter parsing
+ 
+@@ -248,7 +249,7 @@ binariesCmd =
+         , short 'd'
+         , metavar "DIR"
+         , help "Binaries output directory"
+-        , value "binaries"
++        , value defaultBinariesPath
+         , showDefault
+         ]
+ 

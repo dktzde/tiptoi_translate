@@ -49,9 +49,10 @@ python gme_patch_same_lenght.py -i original.gme   # info only
 | Situation | Method |
 |-----------|--------|
 | New audio shorter than original | Zero-padding appended |
-| Up to `--max-diff` too large | `atempo` speedup via ffmpeg |
-| Over `--max-diff`, interactive mode | Menu: manual / ffmpeg / Mistral roundtrip |
-| `max_diff=inf` (pipeline mode) | Always ffmpeg truncation, never interactive |
+| New audio larger | 10% faster → lower quality (q3…q0, 20k, 16k) → 16k and faster, up to 2x |
+| Still too large and over `--max-diff`, interactive mode | Menu: manual / ffmpeg / Mistral roundtrip |
+| Still too large, `max_diff=inf` (pipeline mode) | Mistral retranslation, then ffmpeg truncation, never interactive |
+| Result empty or not a valid OGG | Original audio is kept (since v11) |
 
 ### Interactive menu (Option 3 — Mistral roundtrip)
 
@@ -84,14 +85,17 @@ from the existing transcript files created by the pipeline.
 idx   method                  orig     new    voice                              stem
 ----  ----------------------  -------  -----  ---------------------------------  ----
    0  ok                        8,041  8,041  fr-FR-HenriNeural                  Book_0
-   2  atempo                    6,880  6,880  fr-FR-HenriNeural                  Book_2
+   2  speed10                   6,880  6,880  fr-FR-HenriNeural                  Book_2
   11  retranslated             29,211  29,011  fr-FR-EloiseNeural                Book_11
   44  truncated                13,024  13,024  fr-BE-CharlineNeural              Book_44
 ```
 
 **Methods:**
 - `ok` — no resizing needed
-- `atempo` — sped up via ffmpeg atempo filter
+- `speed10` — 10% faster, full quality
+- `quality` — 10% faster, lower quality
+- `quality+atempo x1.25` — lowest quality and faster (total speed factor)
+- `original (...)` — replacement did not fit or was invalid, original audio kept
 - `retranslated` — German text → Mistral → Edge-TTS
 - `retranslated+atempo` — retranslated, then additionally sped up
 - `retranslated+truncated` — retranslated, then additionally truncated
