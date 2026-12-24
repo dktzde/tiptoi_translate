@@ -11,6 +11,7 @@
   Original im Mix (falscher ffmpeg-Eingang)
 - Geräusch am Ende wird erst ab 1,2 s übernommen (`NOISE_TAIL_MIN_SEC`), kürzere Reste waren meist
   abgeschnittene deutsche Wörter
+- Colab-Hinweis beschreibt den Ablauf von Notebook v24 (ohne Google Drive)
 - Backup: `backup/pipeline_v40.py`
 
 ## tools/ – 2026-12-24
@@ -18,6 +19,7 @@
 - `sprecher.py`: Stimmabdruck und Tonhöhe messen, Textblöcke vergleichen, `speakers.json` schreiben
 - `gme_pruefen.py`: gepackte GME byteweise gegen das Original prüfen
 - `emulator_test.py` + `emulator_einrichten.sh`: GME auf dem emulierten Stift ([tt-emu](https://github.com/nomeata/tt-emu)) antippen
+- Geänderte Übersetzungen oder Stimmen verwerfen die alte Vertonung der betroffenen Spur, Textnummern bleiben bei erneutem Export stabil
 - `tttool_bauen.sh` + `tttool_binaries.patch`: tttool aus dem Quellcode mit Spiel-Unterstützung bauen
 
 ## repack_tttool.py v1 – 2026-12-24 (experimentell)
@@ -54,7 +56,8 @@
 - **Bug:** Whisper-Fehler wurden als leeres Transkript gespeichert → jetzt Abbruch mit Resume
 - Audio wird mit `soundfile` dekodiert: aktuelles PyAV in Colab ist inkompatibel zu `faster-whisper` (`metadata_errors`)
 - `libcublas.so.12` wird nachinstalliert und vorgeladen (Colab hat jetzt CUDA 13), Whisper-Schnelltest vor dem Lauf
-- Abbruch nach 5 Whisper-Fehlern ohne Erfolg
+- Abbruch nach 5 Whisper-Fehlern ohne Erfolg; ein fehlgeschlagenes Buch hält die anderen nicht auf
+- Transkripte werden erst vollständig geschrieben und dann umbenannt, Zeitstempel zuerst
 - `colab_pipeline_example.ipynb` und README (EN/FR/DE) angepasst
 - Backup: `backup/colab_pipeline_v24.ipynb`
 

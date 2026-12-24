@@ -13,10 +13,11 @@ def chk(n,c,x=""):
     global ok; ok&=bool(c); print("PASS" if c else "FAIL",n,x)
 chk("Dateigröße gleich",len(a)==len(b),f"{len(a)} / {len(b)}")
 chk("Prüfsumme gültig",sum(b[:-4])&0xffffffff==u(b,len(b)-4)); chk("Prüfsumme Original gültig",sum(a[:-4])&0xffffffff==u(a,len(a)-4))
+def count(d):
+    t1,t2=u(d,4),u(d,0x60); first=u(d,t1); return ((t2 if t1<t2<first else first)-t1)//8
 def table(d,o):
-    t=u(d,o); 
-    if not t or t>=len(d): return t,[]
-    n=(u(d,t)-t)//8; return t,[struct.unpack_from("<II",d,t+8*i) for i in range(n)]
+    t=u(d,o)   # beide Tabellen haben gleich viele Einträge
+    return t,([struct.unpack_from("<II",d,t+8*i) for i in range(count(d))] if 0<t<len(d) else [])
 T1,E1=table(a,4); T2,E2=table(a,0x60); chk("Tabelle 1 gleich",table(b,4)==(T1,E1),len(E1)); chk("Tabelle 2 gleich",table(b,0x60)==(T2,E2),len(E2))
 seg=sorted(set(E1+E2)); print("verschiedene Audiobereiche",len(seg))
 m=bytearray(len(a)); 

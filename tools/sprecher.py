@@ -130,6 +130,17 @@ def setzen(buch: str, plan_datei: str) -> None:
                     karte[f"{buch}_{i}"] = s["stimme"]
                     n += 1
         print(f"{name}: {n} Spuren → Stimme {s['stimme']}")
+    # Schon vertonte Spuren mit neuer Stimme verwerfen, sonst bleibt beim Fortsetzen die alte Stimme
+    alt = data.get("voice_map", {})
+    verworfen = 0
+    for stem, stimme in karte.items():
+        if alt.get(stem, 0) != stimme:
+            for f in (ROOT / "05_tts_output" / buch).glob(f"*/{stem}[._]*"):
+                f.unlink()
+                verworfen += 1
+    if verworfen:
+        print(f"{verworfen} vertonte Dateien mit alter Stimme verworfen → Schritt Vertonen wiederholen")
+    data.setdefault("silhouette", 0.0)
     data.update(num_speakers=len(plan["sprecher"]) + 1, voice_map=karte, method="manuell (tools/sprecher.py)")
     ziel.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"→ {ziel}")

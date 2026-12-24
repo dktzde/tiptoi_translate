@@ -49,8 +49,8 @@ def audio_table(data: bytes, header: int, count: int | None = None) -> list[tupl
     start = u32(data, header)
     if count is None:
         # Die Tabelle endet an der 2. Tabelle oder an der ersten Tonspur
-        second = u32(data, 0x60)
-        end = second if start < second else u32(data, start)
+        second, first_audio = u32(data, 0x60), u32(data, start)
+        end = second if start < second < first_audio else first_audio
         count = (end - start) // 8
     return [struct.unpack_from("<II", data, start + 8 * i) for i in range(count)]
 
@@ -79,12 +79,16 @@ def restore_game_tables(orig: bytes, new: bytes, stem: str, ogg_dir: Path) -> by
 
     if u32(orig, 0x60):
         old_xor, new_xor = xor_table(orig, audio_table(orig, 0x04)[0][0]), xor_table(new, main_new[0][0])
-        table = list(main_new)
-        for i, (a, b) in enumerate(zip(audio_table(orig, 0x04), audio_table(orig, 0x60, count))):
-            if a != b:   # Spur gibt es nur in der 2. Tabelle, siehe extract_second_table() in pipeline.py
+        # Zeigt die 2. Tabelle auf eine Hauptspur (auch mit anderer Nummer), gilt deren neue Fassung
+        rebuilt = dict(zip(reversed(audio_table(orig, 0x04)), reversed(main_new)))
+        table = []
+        for i, entry in enumerate(audio_table(orig, 0x60, count)):
+            if entry not in rebuilt:   # nur in der 2. Tabelle, siehe extract_second_table() in pipeline.py
                 ogg = ogg_dir / f"{stem}_{count + i}.ogg"
-                audio = ogg.read_bytes() if ogg.exists() else orig[b[0]:sum(b)].translate(old_xor)
-                table[i] = (append(audio.translate(new_xor)), len(audio))
+                audio = ogg.read_bytes() if ogg.exists() else b""
+                audio = audio or orig[entry[0]:sum(entry)].translate(old_xor)
+                rebuilt[entry] = (append(audio.translate(new_xor)), len(audio))
+            table.append(rebuilt[entry])
         struct.pack_into("<I", out, 0x60, append(b"".join(struct.pack("<II", *e) for e in table)))
     if u32(orig, 0x8C):
         flags = u32(orig, 0x8C)
@@ -131,9 +135,9 @@ def main() -> None:
         yaml = original.replace("\nscripts:", f"\nmedia-path: neu/t_%s\nextra-media: {order}\nscripts:", 1)
         if "extra-media" not in yaml:
             sys.exit("Unerwarteter Aufbau der YAML")
+        yaml = "\n".join(l for l in yaml.splitlines() if not l.startswith("gme-lang:"))
         if args.language:
-            yaml = f"gme-lang: {args.language}\n" + "\n".join(
-                l for l in yaml.splitlines() if not l.startswith("gme-lang:"))
+            yaml = f"gme-lang: {args.language}\n{yaml}"
         (w / "neu.yaml").write_text(yaml + "\n", encoding="utf-8")
         run([tttool, "assemble", w / "neu.yaml", w / "neu.gme"], w)
         (w / "neu.gme").write_bytes(

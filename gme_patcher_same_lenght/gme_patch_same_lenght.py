@@ -274,7 +274,8 @@ def _fit_to_size(raw: bytes, max_bytes: int) -> tuple[bytes | None, str]:
     if smallest is None:
         return None, ""
     speed = BASE_SPEED * smallest / max_bytes
-    while speed <= MAX_SPEED:
+    while speed < MAX_SPEED * 1.03:
+        speed = min(speed, MAX_SPEED)   # die Höchstgeschwindigkeit selbst immer noch probieren
         result = _encode(raw, smallest_args, speed)
         if result and len(result) <= max_bytes:
             return result, f"quality+atempo x{speed:.2f}"
@@ -615,8 +616,8 @@ def _interactive_menu(idx: int, raw: bytes, orig_audio: bytes, max_bytes: int,
                 print(f"    ✓ Manuell → {len(result):,} B")
                 return result, "manual"
         print(f"    → Fallback: Dauer-Reduktion")
-        result = _truncate_ogg_inline(raw, max_bytes) or orig_audio
-        return result, "truncated"
+        result = _truncate_ogg_inline(raw, max_bytes)
+        return (result, "truncated") if result else (orig_audio, "original (passt nicht)")
 
     elif choice == '3' and de_text:
         print(f"  → Option 3: DE-Text → Mistral → Edge-TTS...")
@@ -630,16 +631,16 @@ def _interactive_menu(idx: int, raw: bytes, orig_audio: bytes, max_bytes: int,
             if shrunk:
                 print(f"    ✓ Retranslated + atempo → {len(shrunk):,} B")
                 return shrunk, "retranslated+atempo"
-            result = _truncate_ogg_inline(result, max_bytes) or orig_audio
-            return result, "retranslated+truncated"
+            result = _truncate_ogg_inline(result, max_bytes)
+            return (result, "retranslated+truncated") if result else (orig_audio, "original (passt nicht)")
         print(f"    ⚠ Retranslation fehlgeschlagen → Dauer-Reduktion")
-        result = _truncate_ogg_inline(raw, max_bytes) or orig_audio
-        return result, "truncated"
+        result = _truncate_ogg_inline(raw, max_bytes)
+        return (result, "truncated") if result else (orig_audio, "original (passt nicht)")
 
     else:
         print(f"  → Option 2: Dauer-Reduktion...")
-        result = _truncate_ogg_inline(raw, max_bytes) or orig_audio
-        return result, "truncated"
+        result = _truncate_ogg_inline(raw, max_bytes)
+        return (result, "truncated") if result else (orig_audio, "original (passt nicht)")
 
 
 # ─── Stimmen-Zuordnung ────────────────────────────────────────────────────────
@@ -760,6 +761,12 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
         if offset_to_canonical[orig_off] == i and i in file_index \
                 and file_index[i].stat().st_size > orig_len:
             fits[i] = pool.submit(_fit_to_size, file_index[i].read_bytes(), orig_len)
+    if fits:
+        print(f"Größenanpassung: {len(fits)} Spuren ...", flush=True)
+    try:
+        fits = {i: job.result() for i, job in fits.items()}
+    finally:
+        pool.shutdown(cancel_futures=True)   # bei Abbruch keine wartenden Aufträge mehr starten
 
     for i, (orig_off, orig_len) in enumerate(entries):
         canonical = offset_to_canonical[orig_off]
@@ -778,7 +785,7 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
                 print(f"  idx={i}: {over:+,} B ({over_pct:.0%}) [{file_voice.split('-')[2]}]",
                       flush=True)
 
-                fitted, fit_method = fits[canonical].result()
+                fitted, fit_method = fits[canonical]
                 if fitted:
                     raw = fitted
                     method = fit_method
@@ -865,7 +872,7 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
                   flush=True)
             new_raw = _tts_to_ogg(fr_text, item["voice"], item["orig_len"])
             if not new_raw:
-                print(f"  ⚠ TTS fehlgeschlagen → bleibt truncated")
+                print(f"  ⚠ TTS fehlgeschlagen → bisherige Lösung bleibt")
                 continue
 
             if len(new_raw) <= item["orig_len"]:
@@ -890,8 +897,6 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
             print(f"  ✓ {new_method} → {len(new_bytes):,} B", flush=True)
 
         print(f"\n  Batch fertig: {retranslated_ok}/{len(pending_retranslate)} erfolgreich", flush=True)
-
-    pool.shutdown()
 
     # ── Endkontrolle: nie leere oder kaputte Spuren schreiben ──
     for i, (orig_off, orig_len) in enumerate(entries):

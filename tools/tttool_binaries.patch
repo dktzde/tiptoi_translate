@@ -13,10 +13,10 @@ index fcf926f..9487778 100644
               any.hashable ==1.4.2.0,
 diff --git a/src/BinaryPath.hs b/src/BinaryPath.hs
 new file mode 100644
-index 0000000..46353e9
+index 0000000..4feb4fc
 --- /dev/null
 +++ b/src/BinaryPath.hs
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,27 @@
 +{-# LANGUAGE RecordWildCards #-}
 +module BinaryPath where
 +
@@ -32,7 +32,9 @@ index 0000000..46353e9
 +binariesWithPath :: String -> String -> Binaries -> [(String, BC.ByteString)]
 +binariesWithPath directory subdir binaries = map f binaries
 +  where
-+    f (desc, binary) = (printf "%s/%s/%s" directory subdir (BC.unpack desc), binary)
++    f (desc, binary) = (printf "%s/%s/%s" directory subdir (map safe (BC.unpack desc)), binary)
++    -- the name comes from the GME file: never let it leave the output directory
++    safe c = if c `elem` "/\\" then '_' else c
 +
 +allBinariesWithPath :: String -> TipToiFile -> [(String, BC.ByteString)]
 +allBinariesWithPath directory (TipToiFile {..}) =

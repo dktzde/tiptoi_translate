@@ -8,6 +8,8 @@
 Format der Übersetzungsdateien (mehrere Teile möglich: fr_1.tsv, fr_2.tsv …):  nr<TAB>Übersetzung
 Ein "-" lässt die Originalspur stehen (Geräusche, Musik, Reste anderer Bücher).
 Gleiche deutsche Texte stehen nur einmal in der Liste und werden allen Spuren zugeordnet.
+Ein erneuter Export behält die Nummern bekannter Texte, neue Texte bekommen neue Nummern am Ende.
+Geänderte Übersetzungen verwerfen die alte Vertonung der Spur.
 """
 import json
 import re
@@ -42,7 +44,17 @@ def export(buch: str) -> None:
         t = texte.setdefault(de, {"ids": [], "d": 1e9})
         t["ids"].append(nummer(ogg))
         t["d"] = min(t["d"], sf.info(str(ogg)).duration)
-    liste = [{"nr": i, "de": de, **t} for i, (de, t) in enumerate(texte.items(), 1)]
+    alt = {}
+    if (out / "texte.json").exists():
+        alt = {x["de"]: x["nr"] for x in json.loads((out / "texte.json").read_text(encoding="utf-8"))}
+    naechste = max(alt.values(), default=0) + 1
+    liste = []
+    for de, t in texte.items():
+        nr = alt.get(de)
+        if nr is None:
+            nr, naechste = naechste, naechste + 1
+        liste.append({"nr": nr, "de": de, **t})
+    liste.sort(key=lambda x: x["nr"])
     (out / "texte.json").write_text(json.dumps(liste, ensure_ascii=False, indent=0), encoding="utf-8")
     (out / "texte.tsv").write_text(
         "".join(f"{x['nr']}\t{x['d']:.1f}\t{x['de']}\n" for x in liste), encoding="utf-8")
@@ -51,7 +63,7 @@ def export(buch: str) -> None:
 
 
 def importieren(buch: str, lang: str, write: bool) -> None:
-    from pipeline import PIPELINE_VERSION
+    from pipeline import PIPELINE_VERSION, _find_resume
     base = ROOT / "04_translated" / buch
     liste = {x["nr"]: x for x in json.loads((base / "texte.json").read_text(encoding="utf-8"))}
     neu: dict[int, str] = {}
@@ -69,13 +81,18 @@ def importieren(buch: str, lang: str, write: bool) -> None:
     if write and not fehlt:
         ziel = base / lang
         ziel.mkdir(exist_ok=True)
-        n = 0
+        n = verworfen = 0
         for nr, x in liste.items():
             for i in x["ids"]:
-                text = "" if neu[nr] == "-" else neu[nr]
-                (ziel / f"{buch}_{i}_{PIPELINE_VERSION}.txt").write_text(text, encoding="utf-8")
+                text, stem = "" if neu[nr] == "-" else neu[nr], f"{buch}_{i}"
+                alt = _find_resume(ziel, stem, ".txt")
+                if not text or alt is None or alt.read_text(encoding="utf-8") != text:
+                    for f in (ROOT / "05_tts_output" / buch / lang).glob(f"{stem}[._]*"):
+                        f.unlink()
+                        verworfen += 1
+                (ziel / f"{stem}_{PIPELINE_VERSION}.txt").write_text(text, encoding="utf-8")
                 n += 1
-        print(f"{n} Dateien geschrieben → {ziel}")
+        print(f"{n} Dateien geschrieben → {ziel}, {verworfen} veraltete Tondateien verworfen")
 
 
 if __name__ == "__main__":
