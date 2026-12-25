@@ -1,5 +1,10 @@
 # Changelog für gme_uebertragen.sh
 
+## 2026-12-25
+
+### Fixed
+- Stift wurde nicht gefunden: Mountpoint ist jetzt `/run/media/<user>/tiptoi`, `/media/<user>/tiptoi` bleibt als Ersatz.
+
 ## 2026-03-28
 
 ### Added

@@ -7,7 +7,9 @@
 #   -h / --help           Hilfe anzeigen
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MOUNTPOINT="/media/dom/tiptoi"
+# Mountpoint je nach System unter /run/media oder /media
+MOUNTPOINT="/run/media/${USER:-$(id -un)}/tiptoi"
+findmnt "$MOUNTPOINT" >/dev/null 2>&1 || MOUNTPOINT="/media/${USER:-$(id -un)}/tiptoi"
 TTTOOL="${HOME}/.local/bin/tttool"
 KEIN_UNMOUNT=0
 PRUEFE_STIFT=0
@@ -42,7 +44,7 @@ for ARG in "$@"; do
             echo "Verwendung: $(basename "$0") [OPTIONEN]"
             echo ""
             echo "Überträgt passende GME-Dateien aus diesem Verzeichnis auf den Tiptoi-Stift."
-            echo "Liest Stift-Konfiguration aus /media/dom/tiptoi/pen.conf."
+            echo "Liest Stift-Konfiguration aus der pen.conf auf dem Stift."
             echo ""
             echo "Optionen:"
             echo "  --pruefe-stift / -p   PIDs und Sprache aller GME-Dateien auf dem Stift prüfen:"
