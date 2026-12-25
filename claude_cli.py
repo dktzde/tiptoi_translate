@@ -57,13 +57,17 @@ def _call(cmd: list[str], text: str) -> str:
     return answer
 
 
+def modell() -> str:
+    return os.getenv("TIPTOI_CLAUDE_MODEL") or "sonnet"
+
+
 def ask_claude(system_prompt: str, text: str) -> str:
     """Schickt text an Claude und gibt die Antwort zurück. Wirft ClaudeError, wenn es endgültig nicht klappt,
     ClaudeBlocked, wenn auch alle weiteren Anfragen scheitern würden."""
     exe = shutil.which("claude")
     if not exe:
         raise ClaudeBlocked("Befehl `claude` nicht gefunden – Claude Code installieren und einmal anmelden")
-    cmd = [os.path.abspath(exe), "-p", "--model", os.getenv("TIPTOI_CLAUDE_MODEL") or "sonnet", "--tools", "", "--safe-mode",
+    cmd = [os.path.abspath(exe), "-p", "--model", modell(), "--tools", "", "--safe-mode",
            "--no-session-persistence", "--output-format", "json", "--system-prompt", system_prompt]
     for wait in (*WAITS, None):
         try:

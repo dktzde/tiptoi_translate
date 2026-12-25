@@ -263,7 +263,7 @@ _MD_RE = re.compile(
 )
 
 _PREAMBLE_RE = re.compile(
-    r'(Bien s.r|je suis pr.t .* traduire|Voici la traduction|'
+    r'(^\s*Bien s.r\W+(?:voici|je (?:vais|peux) (?:vous )?(?:aider|traduire))|je suis pr.t .* traduire|Voici la traduction|'
     r'Ich bin bereit|Hier ist die .bersetzung|Here is the translation)',
     re.IGNORECASE,
 )

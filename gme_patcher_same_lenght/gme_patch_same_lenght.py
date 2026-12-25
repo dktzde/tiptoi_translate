@@ -32,12 +32,13 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # claude_cli.py liegt im Hauptordner
-from claude_cli import ClaudeBlocked, ClaudeError, ask_claude
+from claude_cli import ClaudeBlocked, ClaudeError, ask_claude, modell
 
 
 # ─── Sprachkonfiguration ─────────────────────────────────────────────────────
@@ -327,7 +328,10 @@ class _Zwischenstand:
 
     @staticmethod
     def key(de_text: str, target_chars: int, lang: str) -> str:
-        return f"{lang}|{target_chars}|{de_text}"
+        # Modell und Prompts gehören dazu: nach einer Änderung nicht die alten Texte weiterverwenden
+        cfg = LANG_CONFIG.get(lang, LANG_CONFIG["fr"])
+        prompts = zlib.crc32((cfg["shorten_prompt"] + cfg.get("batch_prompt", "")).encode())
+        return f"{lang}|{modell()}|{prompts:08x}|{target_chars}|{de_text}"
 
     def sichern(self, neu: dict[str, str]) -> None:
         self.texte.update(neu)
@@ -496,16 +500,14 @@ def _batch_retranslate(
                 n, text = int(m.group(1)), " ".join(m.group(2).split())
                 if text and 1 <= n <= len(batch):
                     results[batch[n - 1]["idx"]] = text
-            try:
-                for entry in batch:   # in der Antwort vergessene einzeln nachholen
-                    if not results.get(entry["idx"]):
-                        results[entry["idx"]] = _shorten_translate(entry["de_text"], target_len(entry), lang)
-            finally:   # auch bei Abbruch sichern
-                _stand.sichern({key(e): results[e["idx"]] for e in batch if results.get(e["idx"])})
         else:
-            print(f"  ⚠ Batch {batch_num}: kein Ergebnis")
-            for entry in batch:
-                results[entry["idx"]] = None
+            print(f"  ⚠ Batch {batch_num}: kein Ergebnis → Einträge einzeln")
+        try:
+            for entry in batch:   # fehlende einzeln nachholen
+                if not results.get(entry["idx"]):
+                    results[entry["idx"]] = _shorten_translate(entry["de_text"], target_len(entry), lang)
+        finally:   # auch bei Abbruch sichern
+            _stand.sichern({key(e): results[e["idx"]] for e in batch if results.get(e["idx"])})
 
     return results
 
@@ -1014,10 +1016,13 @@ if __name__ == "__main__":
         help="03_transcripts/{buch}/ – DE-Transkripte für Option 3 (Retranslation)",
     )
     args = parser.parse_args()
-    patch_gme(
-        args.original_gme, args.media_dir, args.output_gme,
-        voice=args.voice, lang=args.lang,
-        max_diff=args.max_diff,
-        speakers_json=args.speakers_json,
-        transcripts_dir=args.transcripts_dir,
-    )
+    try:
+        patch_gme(
+            args.original_gme, args.media_dir, args.output_gme,
+            voice=args.voice, lang=args.lang,
+            max_diff=args.max_diff,
+            speakers_json=args.speakers_json,
+            transcripts_dir=args.transcripts_dir,
+        )
+    except ClaudeBlocked as e:
+        sys.exit(f"\n⛔ {e}")
