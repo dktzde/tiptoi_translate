@@ -43,7 +43,7 @@ import emoji
 import edge_tts
 from faster_whisper import WhisperModel
 
-from claude_cli import ClaudeError, ClaudeTruncated, ask_claude
+from claude_cli import ClaudeEmpty, ClaudeError, ClaudeTruncated, ask_claude
 
 load_dotenv()
 
@@ -263,7 +263,7 @@ _MD_RE = re.compile(
 )
 
 _PREAMBLE_RE = re.compile(
-    r'(^\s*Bien s.r\W+(?:voici|je (?:vais|peux) (?:vous )?(?:aider|traduire))|je suis pr.t .* traduire|Voici la traduction|'
+    r'(^\s*Bien s.r\W+voici|je suis pr.t .* traduire|Voici la traduction|'
     r'Ich bin bereit|Hier ist die .bersetzung|Here is the translation)',
     re.IGNORECASE,
 )
@@ -542,19 +542,25 @@ def translate_batch(
 
         try:
             result = ask_claude(system_prompt, user_msg)
-        except ClaudeTruncated:
-            result = ""   # zu lange Antwort → unten einzeln übersetzen
+        except (ClaudeTruncated, ClaudeEmpty) as e:
+            print(f"  ⚠ Batch {b_num}: {e} → Texte einzeln", flush=True)
+            result = ""
 
         # ─── Antwort parsen ───────────────────────────────────────────────────
         antworten = {int(n): a.strip() for n, a in re.findall(r"<<<(\d+)>>>(.*?)(?=<<<\d+>>>|\Z)", result, re.S)}
-        parsed_ok = 0
-        for i, (text, translation_file) in enumerate(batch, 1):
+        fehlend = []
+        for i, (text, translation_file) in enumerate(batch, 1):   # erst alles Brauchbare sichern
             if antworten.get(i):
                 translation_file.write_text(antworten[i], encoding="utf-8")
-                parsed_ok += 1
-            else:   # fehlt oder leer → Einzelaufruf
-                print(f"  ⚠ Keine Antwort für {translation_file.stem} – Einzelaufruf", flush=True)
+            else:
+                fehlend.append((text, translation_file))
+        parsed_ok = len(batch) - len(fehlend)
+        for text, translation_file in fehlend:   # fehlt oder leer → Einzelaufruf
+            print(f"  ⚠ Keine Antwort für {translation_file.stem} – Einzelaufruf", flush=True)
+            try:
                 translate_one(text, translation_file, system_prompt)
+            except (ClaudeTruncated, ClaudeEmpty) as e:
+                print(f"  ⚠ {translation_file.stem}: {e} – bleibt offen, beim nächsten Start neuer Versuch", flush=True)
 
         print(f"  Batch {b_num}/{total_batches}: {parsed_ok}/{len(batch)} OK", flush=True)
 

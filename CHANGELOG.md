@@ -12,6 +12,8 @@
 - Beim Packen bleiben fertige Kürzungen nach einem Abbruch erhalten, auch bei Option 3 im Menü (`06_output/*.kuerzungen.json`)
 - `tiptoi.sh` liegt jetzt im Repo und lässt sich aus jedem Ordner starten
 - **Bug:** Kurze Texte mit „bien sûr“ galten als Einleitung der KI und wurden nicht vertont
+- Leere Antworten von Claude brechen den Lauf nicht mehr ab: Die Texte werden einzeln angefragt, was dann noch fehlt, wird
+  gemeldet und beim nächsten Start erneut versucht. Fertige Antworten eines Stapels werden vorher gesichert
 - `BATCH_MAX_CHARS` 1600 → 6000: weniger Aufrufe
 - README neu geschrieben (kürzer, Schnellstart zuerst), Stimmentabellen nach `docs/voices.md`
 - Backup: `backup/pipeline_v41.py`
