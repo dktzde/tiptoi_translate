@@ -19,6 +19,7 @@ backup/
 06_output/*.gmex
 06_output/uebertragen_*/
 06_output/temp/
+06_output/*.kuerzungen.json
 
 # ── Testdaten ─────────────────────────────────────────────────────
 model_test/WWW_Unser_Wald/
@@ -35,9 +36,14 @@ __pycache__/
 *.sh
 !06_output/*.sh
 !colab_sync.sh
+!tiptoi.sh
 
 # ── Logs und temporäre Dateien ────────────────────────────────────
 *.log
 ram_usage.csv
 .claude/
 colab_pipeline_v*.ipynb
+
+# ── Werkzeuge ─────────────────────────────────────────────────────
+!tools/*.sh
+.emuvenv/

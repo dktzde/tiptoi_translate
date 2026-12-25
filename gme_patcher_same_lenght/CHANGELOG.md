@@ -1,5 +1,34 @@
 # Changelog – gme_patch_same_lenght.py
 
+## v12 – 2026-12-24
+
+### Claude statt Mistral
+
+- Kürzen und Nachübersetzen (Menü-Option 3 und automatisch im Pipeline-Modus) läuft über `claude -p`
+  (`claude_cli.py` im Hauptordner), `MISTRAL_API_KEY` entfällt. Gilt auch für `retranslate_oversized.py`
+- Backup: `backup/gme_patch_same_lenght_v11.py`
+
+## v11 – 2026-12-24
+
+### Stumme Spuren behoben, Größenanpassung neu
+
+- **Bug:** Scheiterte ffmpeg (libvorbis kann bei 22050 Hz mono nicht unter ~16 kbps), blieb eine leere
+  Datei zurück. Der Rückgabewert wurde nicht geprüft, 0 Bytes galten als „passt" → die Spur bestand nur
+  aus Nullen und war stumm. Betroffen z.B.: 82 von 722 Spuren in `WWW_Flughafen_ch_sl_v37.gme`
+- **Fix:** `_encode()` prüft Rückgabewert und OGG-Header; Endkontrolle vor dem Schreiben stellt bei
+  ungültigem Audio das Original wieder her
+- **Neue Stufen** (`_fit_to_size`): speed10 → q3…q0 → 20k → 16k → 16k + schneller (bis 2x).
+  `q=-1` entfällt (wird größer als q0), jede Stufe kodiert direkt aus der Quelle, Abbruch beim ersten Treffer
+- Methode im Log enthält jetzt das Tempo (z.B. `quality+atempo x1.25`)
+- Anpassung läuft parallel (`FIT_WORKERS = 3`)
+- **Bug:** Spuren wurden in Tabellen-Reihenfolge hintereinander geschrieben. Liegen sie in der Datei anders
+  (z.B. Zusatzspuren der 2. Audiotabelle), verschoben sich Adressen trotz `shift=0`
+- **Fix:** Jede Spur wird an ihren Originalplatz geschrieben, beide Tabellen bleiben unverändert
+- Mit älteren Versionen gepackte Bücher sollten neu gepackt werden
+- Backup: `backup/gme_patch_same_lenght_v10.py`
+
+---
+
 ## v10 – 2026-03-27
 
 ### 10%-Beschleunigung als erster Schritt

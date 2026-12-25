@@ -5,7 +5,7 @@ Workflow pro Audiodatei:
   1. GME entpacken      (tttool)
   2. Pro OGG-Datei:
      a) Transkribieren  (faster-whisper, DE) → txt
-     b) Übersetzen      (Mistral API, DE→Zielsprache) → txt
+     b) Übersetzen      (claude -p, DE→Zielsprache) → txt
      c) TTS generieren  (edge-tts)          → mp3
      d) OGG konvertieren (ffmpeg)           → ogg
   3. GME neu packen     (tttool)
@@ -20,13 +20,12 @@ Verwendung:
   python pipeline.py 01_input/buch.gme --no-fast-tts   Zufällige TTS-Pausen aktivieren (Standard: aus)
 """
 
-import os
 import gc
 import re
 import sys
 import json
-import time
 import random
+import struct
 import asyncio
 import subprocess
 import argparse
@@ -43,7 +42,8 @@ from dotenv import load_dotenv
 import emoji
 import edge_tts
 from faster_whisper import WhisperModel
-from mistralai import Mistral
+
+from claude_cli import ClaudeEmpty, ClaudeError, ClaudeTruncated, ask_claude
 
 load_dotenv()
 
@@ -58,8 +58,11 @@ COLAB_DIR       = BASE_DIR / "07_colab_upload"
 TTTOOL          = "tttool"
 DEFAULT_LANGUAGE = "fr"
 DEFAULT_WHISPER  = "small"
-PIPELINE_VERSION     = "v36"  # wird an alle erzeugten Dateinamen angehängt
-NOISE_MIX_MIN_SEC    = 0.5    # Geräuschanteil < dieser Wert → kein Mix, nur TTS
+PIPELINE_VERSION     = "v42"  # wird an alle erzeugten Dateinamen angehängt
+NOISE_MIX_MIN_SEC    = 0.5    # Geräusch vorne < dieser Wert → kein Mix, nur TTS
+NOISE_TAIL_MIN_SEC   = 1.2    # Geräusch hinten: kürzere Reste sind meist abgeschnittene deutsche Wörter
+TTS_PARALLEL         = 4      # gleichzeitige edge-tts-Anfragen (nur mit --fast-tts)
+BATCH_MAX_CHARS      = 6000   # Übersetzungs-Batch: max. Zeichen pro Anfrage an claude -p
 MIN_RESUME_VERSION   = 29     # v29-Transkripte weiterhin gültig (kein Whisper-Neulauf)
                                # Dateien älter als v{MIN_RESUME_VERSION} werden ignoriert
                                # v30: --skip-assemble Flag (für gme_patch.py Workflow)
@@ -69,10 +72,24 @@ MIN_RESUME_VERSION   = 29     # v29-Transkripte weiterhin gültig (kein Whisper-
                                # v34: --fast-tts Flag (Standard: an) – überspringt zufällige TTS-Pausen
                                # v35: kompaktere Ausgaben (Schritt 1–5): Counts statt Einzeldatei-Logs
                                # v36: --use-patcher-sl: sl_lang unterstützt alle 5 Sprachen (fr/ch/vo/by/nd)
+                               # v37: Übersetzungs-Batch: zeichenbasiert (BATCH_MAX_CHARS) statt fix 10
+                               # v38: Retry auch bei Mistral 503 / unreachable_backend
+                               # v39: _ts.json-Resume über Versionen hinweg, BATCH_MAX_CHARS 1600
+                               # v40: Tonspuren, die nur in der 2. Audiotabelle stehen, werden mitübersetzt
+                               # v41: TTS parallel, Stille gekürzt, Mix vorne+hinten nutzt TTS statt Original
+                               # v42: Übersetzung über claude -p statt Mistral API
 
 # Tiptoi-kompatibles OGG-Format (Mono, 22050 Hz)
 OGG_CHANNELS   = "1"
 OGG_SAMPLERATE = "22050"
+
+# edge-tts liefert ~0.2s Stille vorne, ~0.8s hinten und ~1s zwischen Sätzen.
+# Pausen auf 0.45s begrenzen, Ränder auf 0.05s: weniger Bytes → bessere Qualität bei --use-patcher-sl.
+TTS_TRIM_FILTER = (
+    "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.05"
+    ":stop_periods=-1:stop_duration=0.45:stop_threshold=-50dB,"
+    "areverse,silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.05,areverse"
+)
 
 # ─── Sprach-Konfiguration ─────────────────────────────────────────────────────
 
@@ -88,10 +105,9 @@ LANG_CONFIG = {
             "fr-BE-GerardNeural",                  # 6 – m, belgisch
             "fr-CH-FabriceNeural",                 # 7 – m, Schweizer FR
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.8,
         "suffix": "_fr",
         "label": "FR",
+        "ziel": "Französische",
         "system_prompt": (
             "Tu es un traducteur pour livres enfants. "
             "Traduis le texte allemand suivant en français naturel et adapté aux enfants. "
@@ -109,10 +125,9 @@ LANG_CONFIG = {
             "de-DE-ConradNeural",                  # 6 – m, Hochdeutsch
             "de-DE-KatjaNeural",                   # 7 – f, Hochdeutsch
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.3,
         "suffix": "_ch",
         "label": "CH",
+        "ziel": "Schweizerdeutsche",
         "system_prompt": (
             "Übersetze die folgenden Tiptoi-Sätze in natürliches Schweizerdeutsch "
             "(Berner Dialekt), verwende einfache Wörter für Kinder und schreibe es so, "
@@ -131,10 +146,9 @@ LANG_CONFIG = {
             "de-CH-JanNeural",                     # 6 – m
             "de-AT-IngridNeural",                  # 7 – f
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.3,
         "suffix": "_vo",
         "label": "VO",
+        "ziel": "Vogtländische",
         "system_prompt": (
             "Du bist ein Übersetzer für Kinderbücher. Übersetze den folgenden "
             "hochdeutschen Text ins Vogtländische (sächsisch-vogtländischer Dialekt). "
@@ -165,10 +179,9 @@ LANG_CONFIG = {
             "de-DE-ConradNeural",                  # 6 – m
             "de-DE-KatjaNeural",                   # 7 – f
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.3,
         "suffix": "_by",
         "label": "BY",
+        "ziel": "Bairische",
         "system_prompt": (
             "Du bist ein Übersetzer für Kinderbücher. Übersetze den folgenden "
             "hochdeutschen Text ins Bairische (Oberbairisch, Münchner Raum). "
@@ -201,10 +214,9 @@ LANG_CONFIG = {
             "de-AT-JonasNeural",                   # 6 – m
             "de-CH-LeniNeural",                    # 7 – f
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.3,
         "suffix": "_nd",
         "label": "ND",
+        "ziel": "Plattdeutsche",
         "system_prompt": (
             "Du bist ein Übersetzer für Kinderbücher. Übersetze den folgenden "
             "hochdeutschen Text ins Plattdeutsche (Nordniederdeutsch / Hamburger Platt). "
@@ -251,20 +263,20 @@ _MD_RE = re.compile(
 )
 
 _PREAMBLE_RE = re.compile(
-    r'(Bien s.r|je suis pr.t .* traduire|Voici la traduction|'
+    r'(^\s*Bien s.r\W+voici|je suis pr.t .* traduire|Voici la traduction|'
     r'Ich bin bereit|Hier ist die .bersetzung|Here is the translation)',
     re.IGNORECASE,
 )
 
 def _clean_translation(text: str) -> str:
     """Entfernt Markdown-Formatierung und Emojis aus Übersetzungstext vor TTS.
-    Gibt leeren String zurück wenn der Text nur ein Mistral-Preamble ohne echten Inhalt ist."""
+    Gibt leeren String zurück wenn der Text nur eine Einleitung ohne echten Inhalt ist."""
     cleaned = emoji.replace_emoji(text, replace='')  # Unicode-Emojis entfernen
     cleaned = _MD_RE.sub('', cleaned)
     cleaned = re.sub(r':[a-z_]+:', '', cleaned)       # :emoji_name: Kurzform entfernen
     cleaned = re.sub(r'\s*[–—]\s*', ', ', cleaned)   # Gedankenstrich → Sprechpause
     cleaned = re.sub(r'\s+', ' ', cleaned).strip()
-    # Mistral-Preamble ohne echten Inhalt (z.B. "Voici la traduction : ...") → überspringen
+    # Nur Einleitung ohne echten Inhalt (z.B. "Voici la traduction : ...") → überspringen
     if _PREAMBLE_RE.search(cleaned) and len(cleaned) < 200:
         return ''
     return cleaned
@@ -377,8 +389,40 @@ def unpack_gme(gme_file: Path) -> Path:
     media_dir = out_dir / "media"
     media_dir.mkdir(exist_ok=True)
     subprocess.run([TTTOOL, "media", "-d", str(media_dir), gme_abs], check=True, capture_output=True)
+    extra = extract_second_table(gme_file, media_dir)
+    if extra:
+        print(f"  {len(extra)} Zusatz-Tonspuren aus der 2. Audiotabelle: {', '.join(extra)}")
 
     return out_dir
+
+
+def extract_second_table(gme_file: Path, media_dir: Path) -> list[str]:
+    """Extrahiert Tonspuren, die nur in der zweiten Audiotabelle (Header 0x60) stehen.
+    tttool media liefert nur die erste Tabelle – abweichende Einträge blieben sonst deutsch.
+    Benennung: {buch}_{N+i}.ogg (N = Einträge pro Tabelle), passend zu gme_patch_same_lenght.py."""
+    d = gme_file.read_bytes()
+    u32 = lambda off: struct.unpack_from("<I", d, off)[0]
+    tab1, tab2 = u32(0x04), u32(0x60)
+    first = u32(tab1)
+    if not tab1 < tab2 < first or first - tab2 != tab2 - tab1:
+        return []
+    n = (tab2 - tab1) // 8
+    known = {u32(tab1 + 8 * i) for i in range(n)}
+    keep = lambda x: (0, 255, x, x ^ 255)
+    xor = next((x for x in range(256)
+                if bytes(b if b in keep(x) else b ^ x for b in d[first:first + 4]) == b"OggS"), None)
+    if xor is None:
+        return []
+    table = bytes(b if b in keep(xor) else b ^ xor for b in range(256))
+    names = []
+    for i in range(n):
+        off, length = u32(tab2 + 8 * i), u32(tab2 + 8 * i + 4)
+        if off in known or length == 0:
+            continue
+        name = f"{gme_file.stem}_{n + i}.ogg"
+        (media_dir / name).write_bytes(d[off:off + length].translate(table))
+        names.append(name)
+    return names
 
 
 # ─── GME neu packen ───────────────────────────────────────────────────────────
@@ -440,75 +484,22 @@ def transcribe_one(ogg_file: Path, model: WhisperModel, transcript_file: Path) -
     return text
 
 
-# ─── Mistral Response Parsing ─────────────────────────────────────────────────
-
-def _extract_text(content) -> str:
-    """Extrahiert Text aus Mistral-Antwort. Magistral (Reasoning) gibt content
-    als Liste von Blöcken zurück (Objekte mit .type/.text), Standard-Modelle als String."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for block in content:
-            btype = getattr(block, "type", None) or (block.get("type") if isinstance(block, dict) else None)
-            if btype == "thinking":
-                continue
-            text = getattr(block, "text", None) or (block.get("text", "") if isinstance(block, dict) else "")
-            if text:
-                parts.append(text)
-        return "".join(parts)
-    return str(content)
-
-
 # ─── Pro-Datei: Übersetzung ───────────────────────────────────────────────────
 
-def translate_one(text: str, client: Mistral, translation_file: Path, system_prompt: str, model: str, temperature: float | None = None) -> str:
+def translate_one(text: str, translation_file: Path, system_prompt: str) -> str:
     if translation_file.exists():
         return translation_file.read_text(encoding="utf-8")
-
-    if not text.strip():
-        translation_file.write_text("", encoding="utf-8")
-        return ""
-
-    kwargs = dict(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": text},
-        ],
-    )
-    if temperature is not None:
-        kwargs["temperature"] = temperature
-
-    waits = [60, 90, 180]
-    for attempt in range(len(waits) + 1):
-        try:
-            resp = client.chat.complete(**kwargs)
-            translated = _extract_text(resp.choices[0].message.content).strip()
-            translation_file.write_text(translated, encoding="utf-8")
-            return translated
-        except Exception as e:
-            if ("429" in str(e) or "rate" in str(e).lower()) and attempt < len(waits):
-                wait = waits[attempt]
-                print(f"    ⚠ RATE LIMIT #{attempt+1} – warte {wait}s ({translation_file.stem})", flush=True)
-                time.sleep(wait)
-            else:
-                raise
-
-    raise RuntimeError("Mistral Rate Limit: alle Versuche ausgeschöpft")
+    translated = ask_claude(system_prompt, text) if text.strip() else ""
+    translation_file.write_text(translated, encoding="utf-8")
+    return translated
 
 
 # ─── Batch-Übersetzung ────────────────────────────────────────────────────────
 
-BATCH_SIZE    = 10
-BATCH_SEP     = "<<<{i}>>>"   # Trennmarker im Prompt
-
 def translate_batch(
     pending: list[tuple[str, Path]],   # (text, translation_file)
-    client: Mistral,
     system_prompt: str,
-    model: str,
-    temperature: float | None = None,
+    ziel: str,                         # Zielsprache, z.B. "Französische"
 ) -> None:
     """Übersetzt pending-Texte in Batches. Bereits vorhandene Dateien werden übersprungen."""
     already_done = sum(1 for _, f in pending if f.exists())
@@ -522,65 +513,56 @@ def translate_batch(
     if already_done:
         print(f"  {already_done} übersprungen (Resume), {len(todo)} werden übersetzt.", flush=True)
 
-    total_batches = (len(todo) + BATCH_SIZE - 1) // BATCH_SIZE
-    print(f"  Batch-Übersetzung: {len(todo)} Texte in {total_batches} Batches (à {BATCH_SIZE})", flush=True)
+    batches: list[list] = []
+    current: list = []
+    current_chars = 0
+    for item in todo:
+        text, _ = item
+        if current and current_chars + len(text) > BATCH_MAX_CHARS:
+            batches.append(current)
+            current, current_chars = [item], len(text)
+        else:
+            current.append(item)
+            current_chars += len(text)
+    if current:
+        batches.append(current)
 
-    for b_idx in range(0, len(todo), BATCH_SIZE):
-        batch = todo[b_idx: b_idx + BATCH_SIZE]
-        b_num = b_idx // BATCH_SIZE + 1
+    total_batches = len(batches)
+    print(f"  Batch-Übersetzung: {len(todo)} Texte in {total_batches} Batches (max. {BATCH_MAX_CHARS} Zeichen)", flush=True)
+
+    for b_num, batch in enumerate(batches, 1):
 
         numbered = "\n\n".join(
             f"<<<{i+1}>>>\n{text}" for i, (text, _) in enumerate(batch)
         )
         user_msg = (
-            f"Übersetze jeden der folgenden {len(batch)} Texte einzeln. "
+            f"Übersetze jeden der folgenden {len(batch)} deutschen Texte einzeln ins {ziel}. "
             f"Antworte exakt in diesem Format – behalte die Marker <<<N>>> bei:\n\n{numbered}"
         )
 
-        kwargs: dict = dict(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user",   "content": user_msg},
-            ],
-        )
-        if temperature is not None:
-            kwargs["temperature"] = temperature
-
-        waits = [60, 90, 180]
-        result = ""
-        for attempt in range(len(waits) + 1):
-            try:
-                resp   = client.chat.complete(**kwargs)
-                result = _extract_text(resp.choices[0].message.content)
-                break
-            except Exception as e:
-                if ("429" in str(e) or "rate" in str(e).lower()) and attempt < len(waits):
-                    wait = waits[attempt]
-                    print(f"  ⚠ RATE LIMIT #{attempt+1} – warte {wait}s (Batch {b_num})", flush=True)
-                    time.sleep(wait)
-                else:
-                    raise
+        try:
+            result = ask_claude(system_prompt, user_msg)
+        except (ClaudeTruncated, ClaudeEmpty) as e:
+            print(f"  ⚠ Batch {b_num}: {e} → Texte einzeln", flush=True)
+            result = ""
 
         # ─── Antwort parsen ───────────────────────────────────────────────────
-        parsed_ok = 0
-        for i, (text, translation_file) in enumerate(batch):
-            marker      = f"<<<{i+1}>>>"
-            next_marker = f"<<<{i+2}>>>"
-            start = result.find(marker)
-            if start == -1:
-                # Fallback: Einzelaufruf
-                print(f"  ⚠ Marker fehlt für {translation_file.stem} – Einzelaufruf", flush=True)
-                translate_one(text, client, translation_file, system_prompt, model, temperature)
-                continue
-            start += len(marker)
-            end = result.find(next_marker, start) if i + 1 < len(batch) else len(result)
-            translated = result[start:end].strip()
-            translation_file.write_text(translated, encoding="utf-8")
-            parsed_ok += 1
+        antworten = {int(n): a.strip() for n, a in re.findall(r"<<<(\d+)>>>(.*?)(?=<<<\d+>>>|\Z)", result, re.S)}
+        fehlend = []
+        for i, (text, translation_file) in enumerate(batch, 1):   # erst alles Brauchbare sichern
+            if antworten.get(i):
+                translation_file.write_text(antworten[i], encoding="utf-8")
+            else:
+                fehlend.append((text, translation_file))
+        parsed_ok = len(batch) - len(fehlend)
+        for text, translation_file in fehlend:   # fehlt oder leer → Einzelaufruf
+            print(f"  ⚠ Keine Antwort für {translation_file.stem} – Einzelaufruf", flush=True)
+            try:
+                translate_one(text, translation_file, system_prompt)
+            except (ClaudeTruncated, ClaudeEmpty) as e:
+                print(f"  ⚠ {translation_file.stem}: {e} – bleibt offen, beim nächsten Start neuer Versuch", flush=True)
 
         print(f"  Batch {b_num}/{total_batches}: {parsed_ok}/{len(batch)} OK", flush=True)
-        time.sleep(0.5)
 
 
 # ─── Pro-Datei: TTS ───────────────────────────────────────────────────────────
@@ -590,18 +572,18 @@ async def tts_one(fr_text: str, mp3_file: Path, voice: str, retries: int = 3) ->
     if mp3_file.exists():
         return True
     last_err = None
+    # Erst in .part schreiben: ein Abbruch hinterlässt so nie eine halbe MP3, die Resume für fertig hält
+    part = mp3_file.with_name(mp3_file.name + ".part")
     for attempt in range(1, retries + 1):
         try:
             communicator = edge_tts.Communicate(fr_text, voice=voice)
-            await communicator.save(str(mp3_file))
-            if mp3_file.exists() and mp3_file.stat().st_size > 0:
+            await communicator.save(str(part))
+            if part.exists() and part.stat().st_size > 0:
+                part.replace(mp3_file)
                 return True
-            if mp3_file.exists():
-                mp3_file.unlink()
         except Exception as e:
             last_err = e
-            if mp3_file.exists():
-                mp3_file.unlink()
+        part.unlink(missing_ok=True)
         if attempt < retries:
             wait = attempt * 5 + random.uniform(0, 2)
             print(f"    ⚠ TTS Fehler (Versuch {attempt}/{retries}), warte {wait:.1f}s: {mp3_file.name} ({last_err})", flush=True)
@@ -615,8 +597,8 @@ async def tts_one(fr_text: str, mp3_file: Path, voice: str, retries: int = 3) ->
 def _get_speech_timing(stem: str, transcripts_dir: Path) -> tuple[float, float, float] | None:
     """Lädt Speech-Timestamps aus Colab-generierter JSON.
     Gibt (speech_start, speech_end, total_duration) oder None zurück."""
-    ts_file = transcripts_dir / f"{stem}_{PIPELINE_VERSION}_ts.json"
-    if not ts_file.exists():
+    ts_file = _find_resume(transcripts_dir, stem, "_ts.json")
+    if ts_file is None:
         return None
     data = json.loads(ts_file.read_text(encoding="utf-8"))
     return data.get("start", 0.0), data.get("end", 0.0), data.get("duration", 0.0)
@@ -628,6 +610,7 @@ def convert_to_ogg(mp3_file: Path, ogg_file: Path):
     subprocess.run(
         [
             "ffmpeg", "-y", "-i", str(mp3_file),
+            "-af", TTS_TRIM_FILTER,
             "-c:a", "libvorbis",
             "-ac", OGG_CHANNELS,
             "-ar", OGG_SAMPLERATE,
@@ -646,27 +629,24 @@ def mix_with_original(original_ogg: Path, mp3_file: Path, ogg_out: Path,
     """Mischt Original-Geräusch mit TTS-Stimme via ffmpeg concat.
     Gibt True zurück wenn Mix sinnvoll, False wenn einfaches convert_to_ogg besser."""
     has_noise_start = start > NOISE_MIX_MIN_SEC
-    has_noise_end   = end < duration - NOISE_MIX_MIN_SEC
+    has_noise_end   = duration - end > NOISE_TAIL_MIN_SEC
 
     if not has_noise_start and not has_noise_end:
         return False  # kein nennenswertes Geräusch → normaler TTS-Pfad
 
-    if has_noise_start and not has_noise_end:
-        # Geräusch vorne: original[0:start] + TTS
-        filt = (f"[0:a]atrim=0:{start},asetpts=PTS-STARTPTS[noise];"
-                f"[noise][1:a]concat=n=2:v=0:a=1[out]")
-        inputs = [str(original_ogg), str(mp3_file)]
-    elif has_noise_end and not has_noise_start:
-        # Geräusch hinten: TTS + original[end:]
-        filt = (f"[1:a]atrim={end},asetpts=PTS-STARTPTS[noise];"
-                f"[0:a][noise]concat=n=2:v=0:a=1[out]")
-        inputs = [str(mp3_file), str(original_ogg)]
-    else:
-        # Geräusch vorne UND hinten: original[0:start] + TTS + original[end:]
-        filt = (f"[0:a]atrim=0:{start},asetpts=PTS-STARTPTS[n1];"
-                f"[0:a]atrim={end},asetpts=PTS-STARTPTS[n2];"
-                f"[n1][2:a][n2]concat=n=3:v=0:a=1[out]")
-        inputs = [str(original_ogg), str(mp3_file), str(original_ogg)]
+    # Eingaben: 0 = Original, 1 = TTS
+    inputs = [str(original_ogg), str(mp3_file)]
+    fmt    = f"aformat=sample_rates={OGG_SAMPLERATE}:channel_layouts=mono"
+    parts  = [f"[1:a]{TTS_TRIM_FILTER},{fmt}[tts]"]
+    labels = "[tts]"
+    if has_noise_start:
+        parts.append(f"[0:a]atrim=0:{start},asetpts=PTS-STARTPTS,{fmt}[n1]")
+        labels = "[n1]" + labels
+    if has_noise_end:
+        parts.append(f"[0:a]atrim={end},asetpts=PTS-STARTPTS,{fmt}[n2]")
+        labels += "[n2]"
+    parts.append(f"{labels}concat=n={labels.count('[')}:v=0:a=1[out]")
+    filt = ";".join(parts)
 
     cmd = ["ffmpeg", "-y"]
     for inp in inputs:
@@ -771,12 +751,11 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
             print()
             print(f"  Fehlende Transkripte: {missing_transcripts}/{total}")
             print()
-            print(f"  Upload-Ordner: 07_colab_upload/{book}/")
-            print(f"  → {zip_path.name}  hochladen nach:  Google Drive / tiptoi /")
-            print(f"  → colab_pipeline_v20.ipynb öffnen")
-            print(f"  → Strg+F9 – alle Zellen ausführen (Config wird automatisch geladen)")
+            print(f"  → colab_pipeline_example.ipynb in Colab öffnen (Laufzeit: T4 GPU)")
+            print(f"  → Konfig-Zelle: BOOKS = ['{book}'], VERSION = '{PIPELINE_VERSION}', HF_TOKEN eintragen")
+            print(f"  → Zelle 0 ausführen, nach dem Neustart Strg+F9 (GME wird vom Ravensburger-Server geladen)")
             print()
-            print(f"  Colab liefert: {book}_transcripts.zip → Google Drive / tiptoi /")
+            print(f"  Die letzte Zelle lädt {book}_transcripts.zip im Browser herunter")
             print(f"  ZIP enthält:")
             print(f"    {{stem}}_{PIPELINE_VERSION}.txt      → Transkripte")
             print(f"    {{stem}}_{PIPELINE_VERSION}_ts.json  → Sprach-Timestamps (für Geräusch-Mix)")
@@ -784,7 +763,7 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
             print()
             print(f"  ZIP entpacken nach:")
             print(f"    03_transcripts/{book}/")
-            print(f"  (Übersetzung Schritt 4 läuft danach automatisch lokal via Mistral)")
+            print(f"  (Übersetzung Schritt 4 läuft danach automatisch lokal mit claude -p)")
             print()
             print(f"  Danach erneut starten:")
             print(f"    python pipeline.py \"{gme_path}\" --language {language}")
@@ -857,7 +836,7 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
 
         pending_translation.append((text, translation_f))
 
-    # Whisper-Modell aus RAM freigeben bevor Mistral startet
+    # Whisper-Modell aus RAM freigeben bevor die Übersetzung startet
     del whisper
     gc.collect()
 
@@ -875,17 +854,9 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
         print(f"  {', '.join(_parts)}.", flush=True)
     print(f"  Whisper-Modell aus RAM entladen.", flush=True)
 
-    # Schritt 4: Pass 3 – Batch-Übersetzung (Mistral)
-    api_key = os.getenv("MISTRAL_API_KEY")
-    if not api_key:
-        raise EnvironmentError("MISTRAL_API_KEY fehlt – bitte .env ausfüllen")
-    mistral = Mistral(api_key=api_key)
-
-    print(f"\n── Schritt 4: Pass 3 – Batch-Übersetzung (Mistral) ──")
-    translate_batch(
-        pending_translation, mistral,
-        cfg["system_prompt"], cfg["model"], cfg.get("temperature"),
-    )
+    # Schritt 4: Pass 3 – Batch-Übersetzung (claude -p)
+    print(f"\n── Schritt 4: Pass 3 – Batch-Übersetzung (claude -p) ──")
+    translate_batch(pending_translation, cfg["system_prompt"], cfg["ziel"])
 
     # Schritt 5: Pass 4 – TTS + OGG pro Datei
     # Alte falsche TTS-Dateien für Geräusch/Copyright-Stems aufräumen
@@ -940,6 +911,27 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
                 if mp3_file.exists():
                     mp3_file.unlink()
         return True
+
+    # MP3s vorab parallel erzeugen; die Schleife unten findet sie per Resume und konvertiert nur noch
+    if fast_tts:
+        sem, jobs = asyncio.Semaphore(TTS_PARALLEL), []
+
+        async def _prefetch(text: str, mp3: Path, voice: str) -> None:
+            async with sem:
+                await tts_one(text, mp3, voice)
+
+        for ogg_file in ogg_files:
+            key   = ogg_file.stem
+            ogg   = tts_dir / ogg_file.name
+            tr_f  = _find_resume(translated_dir, key, ".txt")
+            if tr_f is None or _find_resume(tts_dir, key, ".mp3") or (ogg.exists() and ogg.stat().st_size > 0):
+                continue
+            text = _clean_translation(tr_f.read_text(encoding="utf-8"))
+            if text:
+                jobs.append(_prefetch(text, tts_dir / f"{key}_{PIPELINE_VERSION}.mp3", voice_for(key)))
+        if jobs:
+            print(f"  {len(jobs)} MP3s werden erzeugt ({TTS_PARALLEL} parallel) ...", flush=True)
+            await asyncio.gather(*jobs)
 
     tts_skipped = 0
     tts_done    = 0
@@ -999,7 +991,7 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
         from gme_patch_same_lenght import patch_gme as _patch_gme_sl
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         out_gme = OUTPUT_DIR / f"{book}{cfg['suffix']}_sl_{PIPELINE_VERSION}.gme"
-        # max_diff=inf: niemals interaktives Menü → Retranslation (Mistral) → Truncate
+        # max_diff=inf: niemals interaktives Menü → Retranslation (claude -p) → Truncate
         # Alle 5 LANG_CONFIG-Sprachen erlaubt; Fallback auf 'fr' wenn unbekannt
         sl_lang = language if language in LANG_CONFIG else "fr"
         _patch_gme_sl(
@@ -1074,7 +1066,7 @@ def main():
     parser.add_argument(
         "--offline",
         action="store_true",
-        help="Alles lokal ausführen (Whisper + Mistral), kein Colab-Pause",
+        help="Alles lokal ausführen (Whisper), keine Colab-Pause",
     )
     parser.add_argument(
         "--use-patcher",
@@ -1101,7 +1093,10 @@ def main():
         help="Zufällige Pausen zwischen TTS-Anfragen überspringen (Standard: an). --no-fast-tts aktiviert die Pausen.",
     )
     args = parser.parse_args()
-    asyncio.run(run(Path(args.gme), args.language, args.voice, args.whisper_model, args.limit, args.skip_assemble, args.offline, args.use_patcher, args.use_patcher_sl, args.min_k, args.fast_tts))
+    try:
+        asyncio.run(run(Path(args.gme), args.language, args.voice, args.whisper_model, args.limit, args.skip_assemble, args.offline, args.use_patcher, args.use_patcher_sl, args.min_k, args.fast_tts))
+    except ClaudeError as e:
+        sys.exit(f"\n✗ Übersetzung abgebrochen: {e}\n  Später denselben Befehl erneut starten, fertige Schritte werden übersprungen.")
 
 
 if __name__ == "__main__":

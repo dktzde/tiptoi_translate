@@ -1,5 +1,5 @@
 """
-gme_patch_same_lenght.py v10 – GME Audio-Patcher (Binary-Patch, shift=0)
+gme_patch_same_lenght.py v12 – GME Audio-Patcher (Binary-Patch, shift=0)
 =========================================================================
 Ersetzt Audio in GME direkt im Binary. Jedes Ersatz-Audio wird auf exakt
 die Originalgröße gebracht (Padding oder Kompression). shift ist immer 0,
@@ -11,7 +11,7 @@ Längenanpassung pro Datei:
   - Über --max-diff → interaktives Menü (3 Min Timeout → Auto)
       Option 1: Beide anhören + neuen Text manuell eingeben
       Option 2: Dauer-Reduktion (ffmpeg -t)
-      Option 3: DE-Transkript → Mistral kürzt+übersetzt → Edge-TTS
+      Option 3: DE-Transkript → Claude kürzt+übersetzt → Edge-TTS
 
 Stimmen pro Datei via --speakers-json (Format: pipeline.py speakers.json).
 Protokoll-Datei wird neben der Ausgabe-GME geschrieben (*.log).
@@ -32,9 +32,13 @@ import struct
 import subprocess
 import sys
 import tempfile
-import time
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # claude_cli.py liegt im Hauptordner
+from claude_cli import ClaudeBlocked, ClaudeError, ask_claude, modell
 
 
 # ─── Sprachkonfiguration ─────────────────────────────────────────────────────
@@ -51,8 +55,6 @@ LANG_CONFIG: dict[str, dict] = {
             "fr-BE-GerardNeural",
             "fr-CH-FabriceNeural",
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.8,
         "shorten_prompt": (
             "Tu es un traducteur pour livres enfants. Traduis le texte allemand suivant "
             "en français ET raccourcis-le à environ {target_chars} caractères. "
@@ -80,8 +82,6 @@ LANG_CONFIG: dict[str, dict] = {
             "de-DE-ConradNeural",
             "de-DE-KatjaNeural",
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.3,
         "shorten_prompt": (
             "Übersetze den folgenden deutschen Text ins Schweizerdeutsch (Berner Dialekt) "
             "UND kürze ihn auf ungefähr {target_chars} Zeichen. "
@@ -109,8 +109,6 @@ LANG_CONFIG: dict[str, dict] = {
             "de-CH-JanNeural",
             "de-AT-IngridNeural",
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.3,
         "shorten_prompt": (
             "Übersetze den folgenden deutschen Text ins Vogtländische UND kürze ihn "
             "auf ungefähr {target_chars} Zeichen. Verwende einfache, kindgerechte Sprache. "
@@ -137,8 +135,6 @@ LANG_CONFIG: dict[str, dict] = {
             "de-DE-ConradNeural",
             "de-DE-KatjaNeural",
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.3,
         "shorten_prompt": (
             "Übersetze den folgenden deutschen Text ins Bairische (Oberbairisch) UND kürze "
             "ihn auf ungefähr {target_chars} Zeichen. Verwende einfache, kindgerechte Sprache. "
@@ -165,8 +161,6 @@ LANG_CONFIG: dict[str, dict] = {
             "de-AT-JonasNeural",
             "de-CH-LeniNeural",
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.3,
         "shorten_prompt": (
             "Übersetze den folgenden deutschen Text ins Plattdeutsche (Niederdeutsch) UND "
             "kürze ihn auf ungefähr {target_chars} Zeichen. Verwende einfache, kindgerechte Sprache. "
@@ -217,135 +211,88 @@ def xor_codec(audio: bytes, xor: int) -> bytes:
 
 # ─── Audio-Längenanpassung ────────────────────────────────────────────────────
 
-def _shrink_ogg(raw: bytes, max_bytes: int) -> bytes | None:
-    """atempo-Kompression (iterativ). Gibt None zurück wenn >2x nötig."""
-    base_ratio = len(raw) / max_bytes
-    if base_ratio > 2.0:
-        return None
-
-    for extra in [0.0, 0.15, 0.3, 0.5]:
-        ratio = base_ratio + extra
-        if ratio > 2.0:
-            break
-        with tempfile.TemporaryDirectory() as tmp:
-            in_path = os.path.join(tmp, "in.ogg")
-            out_path = os.path.join(tmp, "out.ogg")
-            Path(in_path).write_bytes(raw)
-            try:
-                subprocess.run(
-                    ["ffmpeg", "-y", "-i", in_path,
-                     "-filter:a", f"atempo={ratio:.4f}",
-                     "-c:a", "libvorbis", "-ac", "1", "-ar", "22050",
-                     "-q:a", "4", out_path],
-                    capture_output=True, timeout=30)
-                result = Path(out_path).read_bytes()
-                if len(result) <= max_bytes:
-                    return result + b'\x00' * (max_bytes - len(result))
-            except Exception:
-                continue
-    return None
+# Stufen von gut nach klein. libvorbis kann bei 22050 Hz mono nicht unter ~16 kbps
+# (Abbruch mit leerer Datei), und q=-1 wird größer als q=0 – beides deshalb nicht enthalten.
+QUALITY_STEPS = [["-q:a", "3"], ["-q:a", "2"], ["-q:a", "1"], ["-q:a", "0"],
+                 ["-b:a", "20k"], ["-b:a", "16k"]]
+BASE_SPEED = 1.1   # edge-tts spricht langsam → immer zuerst 10% schneller
+MAX_SPEED  = 2.0
+FIT_WORKERS = 3
 
 
-def _apply_speed(raw: bytes, factor: float) -> bytes | None:
-    """Beschleunigt OGG um den angegebenen Faktor (z.B. 1.1 = 10% schneller).
-
-    Reduziert Dateigröße proportional zur Beschleunigung (~10% kleiner bei factor=1.1).
-    Keine Qualitätsveränderung – nur kürzere Dauer. Gibt None zurück bei Fehler.
-    """
+def _encode(raw: bytes, codec_args: list[str], speed: float = 1.0,
+            duration: float | None = None) -> bytes | None:
+    """Kodiert nach OGG Vorbis (mono, 22050 Hz). None bei jedem Fehler – nie leere Daten."""
     with tempfile.TemporaryDirectory() as tmp:
         in_path = os.path.join(tmp, "in.ogg")
         out_path = os.path.join(tmp, "out.ogg")
         Path(in_path).write_bytes(raw)
+        cmd = ["ffmpeg", "-y", "-i", in_path]
+        if duration is not None:
+            cmd += ["-t", f"{duration:.3f}"]
+        if speed != 1.0:
+            cmd += ["-filter:a", f"atempo={speed:.4f}"]
+        cmd += ["-c:a", "libvorbis", "-ac", "1", "-ar", "22050", *codec_args, out_path]
         try:
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", in_path,
-                 "-filter:a", f"atempo={factor:.4f}",
-                 "-c:a", "libvorbis", "-ac", "1", "-ar", "22050",
-                 "-q:a", "4", out_path],
-                capture_output=True, timeout=30)
+            proc = subprocess.run(cmd, capture_output=True, timeout=60)
             result = Path(out_path).read_bytes()
-            return result if result else None
-        except Exception:
+        except (OSError, subprocess.TimeoutExpired):
             return None
+    if proc.returncode != 0 or not result.startswith(b"OggS"):
+        return None
+    return result
 
 
-def _reencode_lower_quality(raw: bytes, max_bytes: int) -> tuple[bytes | None, bytes | None]:
-    """Recodiert OGG mit schrittweise sinkender Qualität (q=3 → -1).
+def _fit_to_size(raw: bytes, max_bytes: int) -> tuple[bytes | None, str]:
+    """Bringt OGG auf ≤ max_bytes: 10% schneller → Qualität senken → stärker beschleunigen.
 
-    Gleiche Dauer, kein Inhaltsverlust – nur geringere Bitrate.
-
-    Returns:
-        (fitted, min_quality)
-        - fitted:      erstes Ergebnis ≤ max_bytes (mit Padding), oder None
-        - min_quality: kleinstes erreichtes Ergebnis (q=-1, ohne Padding), oder None
-                       Kann größer als max_bytes sein → als Basis für atempo nutzbar.
+    Jede Stufe kodiert direkt aus raw (kein mehrfacher Qualitätsverlust).
+    Returns: (Audio ohne Padding, Methode) oder (None, "") wenn selbst 2x nicht reicht.
     """
-    fitted = None
-    min_quality = None
-    with tempfile.TemporaryDirectory() as tmp:
-        in_path = os.path.join(tmp, "in.ogg")
-        out_path = os.path.join(tmp, "out.ogg")
-        Path(in_path).write_bytes(raw)
+    result = _encode(raw, ["-q:a", "4"], BASE_SPEED)
+    if result and len(result) <= max_bytes:
+        return result, "speed10"
 
-        # Phase 1: Vorbis-Qualitätsstufen q=3 → -1 (~45 kbps minimum)
-        for q in [3, 2, 1, 0, -1]:
-            try:
-                subprocess.run(
-                    ["ffmpeg", "-y", "-i", in_path,
-                     "-c:a", "libvorbis", "-ac", "1", "-ar", "22050",
-                     "-q:a", str(q), out_path],
-                    capture_output=True, timeout=30)
-                result = Path(out_path).read_bytes()
-                if q == -1:
-                    min_quality = result
-                if fitted is None and len(result) <= max_bytes:
-                    fitted = result + b'\x00' * (max_bytes - len(result))
-            except Exception:
-                continue
+    smallest = None
+    smallest_args = None
+    for args in QUALITY_STEPS:
+        result = _encode(raw, args, BASE_SPEED)
+        if result is None:
+            continue
+        if len(result) <= max_bytes:
+            return result, "quality"
+        if smallest is None or len(result) < smallest:
+            smallest, smallest_args = len(result), args
 
-        # Phase 2: Explizite niedrige Bitraten (unter q=-1, bis ~8 kbps)
-        # Vorbis bei 8k: ~5× kleiner als q=-1, Sprachverständlichkeit bleibt gut
-        for bitrate in ["24k", "16k", "12k", "8k"]:
-            try:
-                subprocess.run(
-                    ["ffmpeg", "-y", "-i", in_path,
-                     "-c:a", "libvorbis", "-ac", "1", "-ar", "22050",
-                     "-b:a", bitrate, out_path],
-                    capture_output=True, timeout=30)
-                result = Path(out_path).read_bytes()
-                min_quality = result  # letzte Stufe ist kleinste
-                if fitted is None and len(result) <= max_bytes:
-                    fitted = result + b'\x00' * (max_bytes - len(result))
-            except Exception:
-                continue
-
-    return fitted, min_quality
+    if smallest is None:
+        return None, ""
+    speed = BASE_SPEED * smallest / max_bytes
+    while speed < MAX_SPEED * 1.03:
+        speed = min(speed, MAX_SPEED)   # die Höchstgeschwindigkeit selbst immer noch probieren
+        result = _encode(raw, smallest_args, speed)
+        if result and len(result) <= max_bytes:
+            return result, f"quality+atempo x{speed:.2f}"
+        speed *= 1.03
+    return None, ""
 
 
-def _truncate_ogg_inline(raw: bytes, max_bytes: int) -> bytes:
-    """Dauer-Reduktion via ffmpeg -t. Fallback wenn Retranslation nicht möglich."""
-    with tempfile.TemporaryDirectory() as tmp:
-        in_p = os.path.join(tmp, "in.ogg")
-        out_p = os.path.join(tmp, "out.ogg")
-        Path(in_p).write_bytes(raw)
-        try:
-            probe = subprocess.run(
-                ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
-                 "-of", "default=noprint_wrappers=1:nokey=1", in_p],
-                capture_output=True, text=True, timeout=10)
-            dur = float(probe.stdout.strip())
-            target_dur = dur * (max_bytes / len(raw)) * 0.90
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", in_p, "-t", f"{target_dur:.3f}",
-                 "-c:a", "libvorbis", "-ac", "1", "-ar", "22050",
-                 "-q:a", "4", out_p],
-                capture_output=True, timeout=30)
-            result = Path(out_p).read_bytes()
-            if len(result) <= max_bytes:
-                return result + b'\x00' * (max_bytes - len(result))
-        except Exception as e:
-            print(f"    ⚠ ffmpeg Fallback fehlgeschlagen: {e}")
-    return raw[:max_bytes]
+def _truncate_ogg_inline(raw: bytes, max_bytes: int) -> bytes | None:
+    """Kürzt die Dauer (Ende fehlt). Letzter Ausweg. None wenn auch das nicht passt."""
+    try:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", "-i", "pipe:0"],
+            input=raw, capture_output=True, timeout=10)
+        dur = float(probe.stdout.strip() or 0) or len(raw) / 4000
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        dur = len(raw) / 4000
+    target = dur * max_bytes / len(raw)
+    for args in (["-q:a", "4"], ["-b:a", "16k"]):
+        for factor in (0.9, 0.7, 0.5, 0.3):
+            result = _encode(raw, args, duration=target * factor)
+            if result and len(result) <= max_bytes:
+                return result
+    return None
 
 
 # ─── Transkript-Suche ─────────────────────────────────────────────────────────
@@ -363,75 +310,55 @@ def _find_transcript(stem: str, transcripts_dir: Path) -> str | None:
     return None
 
 
-# ─── Mistral Response Parsing ────────────────────────────────────────────────
+# ─── Kürzen+Übersetzen (claude -p) ────────────────────────────────────────────
 
-def _extract_text(content) -> str:
-    """Extrahiert Text aus Mistral-Antwort.
-    magistral-medium-latest (Reasoning) gibt content als Liste von Blöcken zurück,
-    Standard-Modelle als String.
-    """
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for block in content:
-            btype = getattr(block, "type", None) or (block.get("type") if isinstance(block, dict) else None)
-            if btype == "thinking":
-                continue
-            text = getattr(block, "text", None) or (block.get("text", "") if isinstance(block, dict) else "")
-            if text:
-                parts.append(text)
-        return "".join(parts)
-    return str(content)
+class _Zwischenstand:
+    """Fertige Kürzungen auf der Platte, damit ein Abbruch (Kontingent leer) sie nicht verliert."""
+    def __init__(self) -> None:
+        self.datei: Path | None = None
+        self.texte: dict[str, str] = {}
 
+    def oeffnen(self, datei: Path | None) -> None:
+        self.datei, self.texte = datei, {}
+        try:
+            if datei and datei.exists():
+                self.texte = json.loads(datei.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
 
-# ─── Mistral Kürzen+Übersetzen ────────────────────────────────────────────────
-
-def _shorten_translate_mistral(de_text: str, target_chars: int,
-                                lang: str) -> str | None:
-    """Ruft Mistral auf: deutschen Text kürzen + in Zielsprache übersetzen."""
-    try:
-        from dotenv import load_dotenv
-        load_dotenv()
-    except ImportError:
-        pass
-
-    api_key = os.environ.get("MISTRAL_API_KEY")
-    if not api_key:
-        return None
-
-    try:
-        from mistralai import Mistral
+    @staticmethod
+    def key(de_text: str, target_chars: int, lang: str) -> str:
+        # Modell und Prompts gehören dazu: nach einer Änderung nicht die alten Texte weiterverwenden
         cfg = LANG_CONFIG.get(lang, LANG_CONFIG["fr"])
-        prompt_tpl = cfg["shorten_prompt"]
-        system_msg = prompt_tpl.format(target_chars=target_chars)
+        prompts = zlib.crc32((cfg["shorten_prompt"] + cfg.get("batch_prompt", "")).encode())
+        return f"{lang}|{modell()}|{prompts:08x}|{target_chars}|{de_text}"
 
-        client = Mistral(api_key=api_key)
-        kwargs = dict(
-            model=cfg["model"],
-            messages=[
-                {"role": "system", "content": system_msg},
-                {"role": "user",   "content": de_text},
-            ],
-            temperature=cfg.get("temperature", 0.5),
-            max_tokens=256,
-        )
-        waits = [60, 90, 180]
-        for attempt in range(len(waits) + 1):
-            try:
-                resp = client.chat.complete(**kwargs)
-                time.sleep(0.5)  # Rate-Limit schonen
-                return _extract_text(resp.choices[0].message.content).strip()
-            except Exception as e:
-                if ("429" in str(e) or "rate" in str(e).lower()) and attempt < len(waits):
-                    print(f"    ⚠ Rate Limit – warte {waits[attempt]}s...", flush=True)
-                    time.sleep(waits[attempt])
-                else:
-                    print(f"    ⚠ Mistral Fehler: {e}")
-                    return None
-        return None
-    except Exception as e:
-        print(f"    ⚠ Mistral Fehler: {e}")
+    def sichern(self, neu: dict[str, str]) -> None:
+        self.texte.update(neu)
+        if self.datei and neu:   # erst daneben schreiben: ein Abbruch hinterlässt nie eine halbe Datei
+            tmp = self.datei.with_name(self.datei.name + ".tmp")
+            tmp.write_text(json.dumps(self.texte, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.datei)
+
+
+_stand = _Zwischenstand()
+
+
+def _shorten_translate(de_text: str, target_chars: int, lang: str) -> str | None:
+    """Deutschen Text mit Claude kürzen + in Zielsprache übersetzen."""
+    cfg = LANG_CONFIG.get(lang, LANG_CONFIG["fr"])
+    key = _stand.key(de_text, target_chars, lang)
+    if key in _stand.texte:
+        return _stand.texte[key]
+    try:
+        text = ask_claude(cfg["shorten_prompt"].format(target_chars=target_chars), de_text)
+        if text:
+            _stand.sichern({key: text})
+        return text
+    except ClaudeBlocked:
+        raise   # weitere Anfragen wären zwecklos → Lauf abbrechen
+    except ClaudeError as e:
+        print(f"    ⚠ {e}")
         return None
 
 
@@ -477,16 +404,16 @@ def _tts_to_ogg(text: str, voice: str, max_bytes: int) -> bytes | None:
 
 def _retranslate(de_text: str, new_len: int, max_bytes: int,
                  voice: str, lang: str) -> bytes | None:
-    """DE-Text → Mistral kürzt+übersetzt → Edge-TTS → OGG.
+    """DE-Text → Claude kürzt+übersetzt → Edge-TTS → OGG.
 
     target_chars = grob geschätzter Zielwert basierend auf Größenverhältnis.
-    Gibt None zurück wenn Mistral oder TTS nicht verfügbar.
+    Gibt None zurück wenn Claude oder TTS nicht verfügbar.
     """
     target_chars = max(10, int(len(de_text) * (max_bytes / new_len) * 0.85))
     print(f"    Ziel: ~{target_chars} Zeichen (DE-Text: {len(de_text)} Zeichen)")
 
-    print(f"    Mistral kürzt+übersetzt ({lang.upper()})...")
-    short_text = _shorten_translate_mistral(de_text, target_chars, lang)
+    print(f"    Claude kürzt+übersetzt ({lang.upper()})...")
+    short_text = _shorten_translate(de_text, target_chars, lang)
     if not short_text:
         return None
     print(f"    Ergebnis: \"{short_text[:60]}{'...' if len(short_text) > 60 else ''}\"")
@@ -498,32 +425,28 @@ def _retranslate(de_text: str, new_len: int, max_bytes: int,
 
 # ─── Batch-Retranslation ─────────────────────────────────────────────────────
 
-def _batch_retranslate_mistral(
+def _batch_retranslate(
     entries: list[dict],
     lang: str,
     batch_size: int = 20,
     max_chars_per_batch: int = 1000,
 ) -> dict[int, str | None]:
-    """Batch-Übersetzung via Mistral: max 20 Einträge ODER 1000 Zeichen pro Aufruf.
+    """Batch-Übersetzung via Claude: max 20 Einträge ODER 1000 Zeichen pro Aufruf.
 
     entries: [{'idx': int, 'de_text': str, 'orig_len': int, 'new_len': int}, ...]
     Returns: {idx: fr_text | None}
     """
-    try:
-        from dotenv import load_dotenv
-        load_dotenv()
-    except ImportError:
-        pass
-
-    api_key = os.environ.get("MISTRAL_API_KEY")
-    if not api_key:
-        print("  ⚠ Kein MISTRAL_API_KEY – Batch-Retranslation übersprungen")
-        return {}
-
     cfg = LANG_CONFIG.get(lang, LANG_CONFIG["fr"])
     system_msg = cfg.get("batch_prompt", cfg["shorten_prompt"].replace(" {target_chars} Zeichen", ""))
 
     results: dict[int, str | None] = {}
+
+    def target_len(entry: dict) -> int:
+        pct = min(0.90, max(0.65, (entry["orig_len"] / entry["new_len"]) * 4.0))
+        return max(10, int(len(entry["de_text"]) * pct))
+
+    def key(entry: dict) -> str:
+        return _stand.key(entry["de_text"], target_len(entry), lang)
 
     # Batches bilden: max batch_size Einträge ODER max_chars_per_batch Zeichen
     batches: list[list[dict]] = []
@@ -532,6 +455,9 @@ def _batch_retranslate_mistral(
     for entry in entries:
         if not entry.get("de_text"):
             results[entry["idx"]] = None
+            continue
+        if key(entry) in _stand.texte:
+            results[entry["idx"]] = _stand.texte[key(entry)]
             continue
         tlen = len(entry["de_text"])
         if cur and (len(cur) >= batch_size or cur_chars + tlen > max_chars_per_batch):
@@ -545,13 +471,6 @@ def _batch_retranslate_mistral(
     if not batches:
         return results
 
-    try:
-        from mistralai import Mistral
-        client = Mistral(api_key=api_key)
-    except Exception as e:
-        print(f"  ⚠ Mistral Import-Fehler: {e}")
-        return results
-
     for batch_num, batch in enumerate(batches, 1):
         total_chars = sum(len(e["de_text"]) for e in batch)
         print(f"\n  ═══ Batch {batch_num}/{len(batches)}: {len(batch)} Einträge, ~{total_chars} Zeichen ═══",
@@ -560,53 +479,35 @@ def _batch_retranslate_mistral(
         # User-Nachricht mit nummerierten Einträgen + Zeichenziel
         lines = []
         for n, entry in enumerate(batch, 1):
-            target_pct = min(0.90, max(0.65, (entry["orig_len"] / entry["new_len"]) * 4.0))
-            target_chars = max(10, int(len(entry["de_text"]) * target_pct))
-            lines.append(f"[{n}] (Ziel: ~{target_chars} Zeichen) {entry['de_text']}")
+            lines.append(f"[{n}] (Ziel: ~{target_len(entry)} Zeichen) {entry['de_text']}")
         user_msg = "\n".join(lines)
 
-        print(f"\n--- Mistral System ---\n{system_msg}")
-        print(f"\n--- Mistral User ---\n{user_msg}", flush=True)
+        print(f"\n--- Claude System ---\n{system_msg}")
+        print(f"\n--- Claude User ---\n{user_msg}", flush=True)
 
-        kwargs = dict(
-            model=cfg["model"],
-            messages=[
-                {"role": "system", "content": system_msg},
-                {"role": "user",   "content": user_msg},
-            ],
-            temperature=cfg.get("temperature", 0.5),
-            max_tokens=min(1024, total_chars * 3),
-        )
-
-        response_text = None
-        waits = [60, 90, 180]
-        for attempt in range(len(waits) + 1):
-            try:
-                resp = client.chat.complete(**kwargs)
-                time.sleep(0.5)
-                response_text = _extract_text(resp.choices[0].message.content).strip()
-                break
-            except Exception as e:
-                if ("429" in str(e) or "rate" in str(e).lower()) and attempt < len(waits):
-                    print(f"  ⚠ Rate Limit – warte {waits[attempt]}s...", flush=True)
-                    time.sleep(waits[attempt])
-                else:
-                    print(f"  ⚠ Mistral Fehler (Batch {batch_num}): {e}")
-                    break
+        try:
+            response_text = ask_claude(system_msg, user_msg)
+        except ClaudeBlocked:
+            raise   # Kontingent leer o.ä.: abbrechen, statt gekürzten Ton als fertig auszugeben
+        except ClaudeError as e:
+            print(f"  ⚠ Batch {batch_num}: {e}")
+            response_text = None
 
         if response_text:
-            print(f"\n--- Mistral Response ---\n{response_text}", flush=True)
-            for line in response_text.split("\n"):
-                m = re.match(r'^\[(\d+)\]\s*(.+)$', line.strip())
-                if m:
-                    n = int(m.group(1))
-                    text = m.group(2).strip()
-                    if 1 <= n <= len(batch):
-                        results[batch[n - 1]["idx"]] = text
+            print(f"\n--- Claude Response ---\n{response_text}", flush=True)
+            # Ein Eintrag darf über mehrere Zeilen gehen; Codeblock-Zeichen (```) gehören nicht dazu
+            for m in re.finditer(r'^[ \t]*\[(\d+)\](.*?)(?=^[ \t]*(?:\[\d+\]|```)|\Z)', response_text, re.M | re.S):
+                n, text = int(m.group(1)), " ".join(m.group(2).split())
+                if text and 1 <= n <= len(batch):
+                    results[batch[n - 1]["idx"]] = text
         else:
-            print(f"  ⚠ Batch {batch_num}: kein Ergebnis")
-            for entry in batch:
-                results[entry["idx"]] = None
+            print(f"  ⚠ Batch {batch_num}: kein Ergebnis → Einträge einzeln")
+        try:
+            for entry in batch:   # fehlende einzeln nachholen
+                if not results.get(entry["idx"]):
+                    results[entry["idx"]] = _shorten_translate(entry["de_text"], target_len(entry), lang)
+        finally:   # auch bei Abbruch sichern
+            _stand.sichern({key(e): results[e["idx"]] for e in batch if results.get(e["idx"])})
 
     return results
 
@@ -631,7 +532,7 @@ def _interactive_menu(idx: int, raw: bytes, orig_audio: bytes, max_bytes: int,
     print(f"  [1] Text manuell eingeben + Edge-TTS")
     print(f"  [2] Dauer-Reduktion (ffmpeg)")
     if de_text:
-        print(f"  [3] Auto-Kürzung (DE-Text → Mistral → Edge-TTS)")
+        print(f"  [3] Auto-Kürzung (DE-Text → Claude → Edge-TTS)")
     print()
     print(f"  Auto → Option {'3' if de_text else '2'} nach 3 Min")
     print(f"{'='*60}")
@@ -663,30 +564,30 @@ def _interactive_menu(idx: int, raw: bytes, orig_audio: bytes, max_bytes: int,
                 return result, "manual"
         print(f"    → Fallback: Dauer-Reduktion")
         result = _truncate_ogg_inline(raw, max_bytes)
-        return result, "truncated"
+        return (result, "truncated") if result else (orig_audio, "original (passt nicht)")
 
     elif choice == '3' and de_text:
-        print(f"  → Option 3: DE-Text → Mistral → Edge-TTS...")
+        print(f"  → Option 3: DE-Text → Claude → Edge-TTS...")
         result = _retranslate(de_text, len(raw), max_bytes, voice, lang)
         if result and len(result) <= max_bytes:
             print(f"    ✓ Retranslated → {len(result):,} B")
             return result, "retranslated"
         elif result:
             # Ergebnis noch zu groß → atempo
-            shrunk = _shrink_ogg(result, max_bytes)
+            shrunk, _ = _fit_to_size(result, max_bytes)
             if shrunk:
                 print(f"    ✓ Retranslated + atempo → {len(shrunk):,} B")
                 return shrunk, "retranslated+atempo"
             result = _truncate_ogg_inline(result, max_bytes)
-            return result, "retranslated+truncated"
+            return (result, "retranslated+truncated") if result else (orig_audio, "original (passt nicht)")
         print(f"    ⚠ Retranslation fehlgeschlagen → Dauer-Reduktion")
         result = _truncate_ogg_inline(raw, max_bytes)
-        return result, "truncated"
+        return (result, "truncated") if result else (orig_audio, "original (passt nicht)")
 
     else:
         print(f"  → Option 2: Dauer-Reduktion...")
         result = _truncate_ogg_inline(raw, max_bytes)
-        return result, "truncated"
+        return (result, "truncated") if result else (orig_audio, "original (passt nicht)")
 
 
 # ─── Stimmen-Zuordnung ────────────────────────────────────────────────────────
@@ -796,9 +697,24 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
     kept = 0
     resized = 0
     log_entries: list[dict] = []
+    _stand.oeffnen(output_gme.with_suffix(".kuerzungen.json"))
     pending_retranslate: list[dict] = []  # Einträge für Batch-Retranslation
 
     canonical_audio: dict[int, bytes] = {}
+
+    # Zu große Audios vorab parallel anpassen (ffmpeg läuft in eigenen Prozessen)
+    pool = ThreadPoolExecutor(FIT_WORKERS)
+    fits = {}
+    for i, (orig_off, orig_len) in enumerate(entries):
+        if offset_to_canonical[orig_off] == i and i in file_index \
+                and file_index[i].stat().st_size > orig_len:
+            fits[i] = pool.submit(_fit_to_size, file_index[i].read_bytes(), orig_len)
+    if fits:
+        print(f"Größenanpassung: {len(fits)} Spuren ...", flush=True)
+    try:
+        fits = {i: job.result() for i, job in fits.items()}
+    finally:
+        pool.shutdown(cancel_futures=True)   # bei Abbruch keine wartenden Aufträge mehr starten
 
     for i, (orig_off, orig_len) in enumerate(entries):
         canonical = offset_to_canonical[orig_off]
@@ -817,36 +733,13 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
                 print(f"  idx={i}: {over:+,} B ({over_pct:.0%}) [{file_voice.split('-')[2]}]",
                       flush=True)
 
-                # Schritt 0: 10% Beschleunigung (edge-tts spricht zu langsam)
-                raw_fast = _apply_speed(raw, 1.1)
-                if raw_fast:
-                    if len(raw_fast) <= orig_len:
-                        raw = raw_fast
-                        method = "speed10"
-                        print(f"    ✓ speed10 → {len(raw_fast):,} B", flush=True)
-                    else:
-                        raw = raw_fast  # kleinere Basis für nachfolgende Schritte
-
-                if method == "ok":
-                    # Schritt 1: Qualitätsreduktion (gleiche Dauer)
-                    quality_fitted, quality_min = _reencode_lower_quality(raw, orig_len)
-                    if quality_fitted:
-                        raw = quality_fitted
-                        method = "quality"
-                        print(f"    ✓ quality → {len(raw):,} B", flush=True)
-                    else:
-                        # Schritt 2: atempo – auf minimaler Qualitätsbasis wenn möglich
-                        # (kleinere Eingabe → atempo bewältigt auch >2x-Fälle)
-                        atempo_input = (quality_min
-                                        if quality_min and len(quality_min) < len(raw)
-                                        else raw)
-                        shrunk = _shrink_ogg(atempo_input, orig_len)
-                        if shrunk:
-                            raw = shrunk
-                            method = "quality+atempo" if atempo_input is quality_min else "atempo"
-                            print(f"    ✓ {method} → {len(raw):,} B", flush=True)
-
-                if method not in ("speed10", "atempo", "quality", "quality+atempo"):
+                fitted, fit_method = fits[canonical]
+                if fitted:
+                    raw = fitted
+                    method = fit_method
+                    print(f"    ✓ {method} → {len(raw):,} B", flush=True)
+                else:
+                    orig_audio_bytes = xor_codec(data[orig_off:orig_off + orig_len], xor)
                     # quality, quality+atempo und atempo haben alle nicht geholfen
                     if max_diff == float('inf'):
                         # Pipeline-Modus: für Batch-Retranslation vormerken
@@ -866,14 +759,14 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
                         else:
                             print(f"    → kein Transkript → Dauer-Reduktion", flush=True)
                         raw = _truncate_ogg_inline(raw, orig_len)
-                        method = "truncated"  # Platzhalter, wird nach Batch ggf. ersetzt
+                        method = "truncated" if raw else "original (passt nicht)"
+                        raw = raw or orig_audio_bytes  # Platzhalter, wird nach Batch ggf. ersetzt
                     elif over_pct > max_diff:
                         # Über Schwelle → interaktives Menü
                         de_text = None
                         if transcripts_dir:
                             de_text = _find_transcript(file_stem, transcripts_dir)
 
-                        orig_audio_bytes = xor_codec(data[orig_off:orig_off + orig_len], xor)
                         raw, method = _interactive_menu(
                             idx=i, raw=raw, orig_audio=orig_audio_bytes,
                             max_bytes=orig_len, voice=file_voice, lang=lang,
@@ -883,7 +776,8 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
                         # Unter Schwelle → ffmpeg Kürzung
                         print(f"    → Dauer-Reduktion (unter {diff_display})", flush=True)
                         raw = _truncate_ogg_inline(raw, orig_len)
-                        method = "truncated"
+                        method = "truncated" if raw else "original (passt nicht)"
+                        raw = raw or orig_audio_bytes
 
                 resized += 1
 
@@ -912,47 +806,33 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
     # ── Batch-Retranslation (Pipeline-Modus) ──────────────────────────────────
     if pending_retranslate:
         print(f"\n  Batch-Retranslation: {len(pending_retranslate)} Einträge...", flush=True)
-        translations = _batch_retranslate_mistral(pending_retranslate, lang)
+        translations = _batch_retranslate(pending_retranslate, lang)
 
         retranslated_ok = 0
         for item in pending_retranslate:
             fr_text = translations.get(item["idx"])
             if not fr_text:
-                log_entries[item["log_idx"]]["mistral_response"] = None
+                log_entries[item["log_idx"]]["retranslation"] = None
                 continue
 
-            log_entries[item["log_idx"]]["mistral_response"] = fr_text
+            log_entries[item["log_idx"]]["retranslation"] = fr_text
             print(f"\n  idx={item['idx']}: TTS \"{fr_text[:50]}{'...' if len(fr_text) > 50 else ''}\"",
                   flush=True)
             new_raw = _tts_to_ogg(fr_text, item["voice"], item["orig_len"])
             if not new_raw:
-                print(f"  ⚠ TTS fehlgeschlagen → bleibt truncated")
+                print(f"  ⚠ TTS fehlgeschlagen → bisherige Lösung bleibt")
                 continue
 
-            # speed10 → quality → quality+atempo → truncated
-            new_method = "retranslated"
-            new_bytes = None
-
-            raw_fast = _apply_speed(new_raw, 1.1)
-            if raw_fast and len(raw_fast) <= item["orig_len"]:
-                new_bytes = raw_fast
-                new_method = "retranslated+speed10"
+            if len(new_raw) <= item["orig_len"]:
+                new_bytes, new_method = new_raw, "retranslated"
             else:
-                working = raw_fast if raw_fast and len(raw_fast) < len(new_raw) else new_raw
-                quality_fitted, quality_min = _reencode_lower_quality(working, item["orig_len"])
-                if quality_fitted:
-                    new_bytes = quality_fitted
-                    new_method = "retranslated+quality"
-                else:
-                    atempo_input = (quality_min if quality_min and len(quality_min) < len(working)
-                                    else working)
-                    shrunk = _shrink_ogg(atempo_input, item["orig_len"])
-                    if shrunk:
-                        new_bytes = shrunk
-                        new_method = "retranslated+quality+atempo"
-                    else:
-                        new_bytes = _truncate_ogg_inline(new_raw, item["orig_len"])
-                        new_method = "retranslated+truncated"
+                new_bytes, fit_method = _fit_to_size(new_raw, item["orig_len"])
+                new_method = f"retranslated+{fit_method}"
+                if not new_bytes:
+                    new_bytes = _truncate_ogg_inline(new_raw, item["orig_len"])
+                    new_method = "retranslated+truncated"
+                if not new_bytes:
+                    continue
 
             if len(new_bytes) < item["orig_len"]:
                 new_bytes = new_bytes + b'\x00' * (item["orig_len"] - len(new_bytes))
@@ -966,57 +846,32 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
 
         print(f"\n  Batch fertig: {retranslated_ok}/{len(pending_retranslate)} erfolgreich", flush=True)
 
+    # ── Endkontrolle: nie leere oder kaputte Spuren schreiben ──
+    for i, (orig_off, orig_len) in enumerate(entries):
+        if offset_to_canonical[orig_off] != i or orig_len == 0:
+            continue
+        original = xor_codec(data[orig_off:orig_off + orig_len], xor)
+        if canonical_audio[i][:4] not in (b"OggS", original[:4]):
+            print(f"  ⚠ idx={i}: Audio ungültig → Original bleibt erhalten", flush=True)
+            canonical_audio[i] = original
+            for entry in log_entries:
+                if entry["idx"] == i:
+                    entry["method"] = "original (ungültig)"
+
     # ── Neue GME zusammenbauen ──
-    result = bytearray(data[:first_audio_offset])
+    # Jede Spur wird genau an ihren Originalplatz geschrieben. Tabellen, Lücken und Spieldaten
+    # bleiben dadurch Byte für Byte erhalten, egal in welcher Reihenfolge die Spuren liegen.
+    result = bytearray(data[:orig_file_size - 4])
+    for i, (orig_off, orig_len) in enumerate(entries):
+        if offset_to_canonical[orig_off] != i or orig_len == 0:
+            continue
+        new_audio = canonical_audio[i]
+        if len(new_audio) != orig_len:
+            raise ValueError(f"idx={i}: {len(new_audio)} statt {orig_len} Bytes")
+        result[orig_off:orig_off + orig_len] = xor_codec(new_audio, xor)
 
-    new_offset_map: dict[int, int] = {}
-    for i, (orig_off, _) in enumerate(entries):
-        canonical = offset_to_canonical[orig_off]
-        if canonical not in new_offset_map:
-            new_offset_map[canonical] = len(result)
-            result.extend(xor_codec(canonical_audio[canonical], xor))
-
-    new_audio_end = len(result)
-    shift = new_audio_end - last_audio_end
-
-    if shift != 0:
-        print(f"WARNUNG: shift={shift:+,} B (erwartet: 0)")
-
-    if post_audio:
-        result.extend(post_audio)
-
-    # Audio-Tabellen aktualisieren
-    for i, (orig_off, _) in enumerate(entries):
-        canonical = offset_to_canonical[orig_off]
-        new_off = new_offset_map[canonical]
-        new_len = len(canonical_audio[canonical])
-        pos = table_offset + i * 8
-        w32(result, pos, new_off)
-        w32(result, pos + 4, new_len)
-
-    add_table_off = r32(bytes(result), 0x0060)
-    if 0 < add_table_off < first_audio_offset and add_table_off != table_offset:
-        add_first_val = r32(bytes(result), add_table_off)
-        if add_first_val == first_audio_offset:
-            add_count = (add_first_val - add_table_off) // 8
-            if add_count == len(entries):
-                for i, (orig_off, _) in enumerate(entries):
-                    canonical = offset_to_canonical[orig_off]
-                    pos = add_table_off + i * 8
-                    w32(result, pos, new_offset_map[canonical])
-                    w32(result, pos + 4, len(canonical_audio[canonical]))
-                print(f"Zusatz-Tabelle: 0x{add_table_off:08X} aktualisiert")
-
-    if post_audio and shift != 0:
-        ptr_lo, ptr_hi = last_audio_end, orig_file_size - 4
-        updated = 0
-        for rs, re_ in [(0, first_audio_offset), (new_audio_end, len(result))]:
-            for off in range(rs, re_ - 3, 4):
-                val = r32(bytes(result), off)
-                if ptr_lo <= val <= ptr_hi:
-                    w32(result, off, val + shift)
-                    updated += 1
-        print(f"Zeiger verschoben: {updated} (shift={shift:+,} B)")
+    shift = len(result) + 4 - orig_file_size
+    new_audio_end = last_audio_end + shift
 
     checksum = sum(result) & 0xFFFFFFFF
     result.extend(struct.pack('<I', checksum))
@@ -1029,6 +884,7 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
         print(f"shift=0 ✓ (Spieldaten unverändert)")
 
     output_gme.write_bytes(bytes(result))
+    output_gme.with_suffix(".kuerzungen.json").unlink(missing_ok=True)   # Zwischenstand nicht mehr nötig
     print(f"Ausgabe: {output_gme}")
 
     # ── Log schreiben ──
@@ -1063,10 +919,10 @@ def _write_log(output_gme: Path, input_gme: Path, lang: str, default_voice: str,
             f"{e['idx']:>5}  {e['method']:<22}  {e['orig_bytes']:>8,}  "
             f"{e['new_bytes']:>8,}  {e['voice']:<35}  {e['stem']}"
         )
-        if e.get("mistral_response"):
-            lines.append(f"       → Mistral: \"{e['mistral_response'][:100]}\"")
-        elif "mistral_response" in e and e["mistral_response"] is None:
-            lines.append(f"       → Mistral: (fehlgeschlagen)")
+        if e.get("retranslation"):
+            lines.append(f"       → Claude: \"{e['retranslation'][:100]}\"")
+        elif "retranslation" in e and e["retranslation"] is None:
+            lines.append(f"       → Claude: (fehlgeschlagen)")
     lines += [
         "",
         "Methoden-Zusammenfassung:",
@@ -1117,7 +973,7 @@ if __name__ == "__main__":
         sys.exit(0)
 
     parser = argparse.ArgumentParser(
-        description="GME Audio-Patcher v9 – Binary-Patch, shift=0",
+        description="GME Audio-Patcher v12 – Binary-Patch, shift=0",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Beispiele:\n"
@@ -1129,7 +985,7 @@ if __name__ == "__main__":
             "Audio-Anpassung:\n"
             "  Kürzer als Original    → Null-Padding\n"
             "  Bis --max-diff zu groß → atempo (kein Input)\n"
-            "  Über --max-diff        → Menü: [1] manuell [2] ffmpeg [3] Mistral\n"
+            "  Über --max-diff        → Menü: [1] manuell [2] ffmpeg [3] Claude\n"
             "                          (3 Min Timeout → automatisch)\n"
             "\n"
             "Sprachen: fr ch vo by nd\n"
@@ -1160,10 +1016,13 @@ if __name__ == "__main__":
         help="03_transcripts/{buch}/ – DE-Transkripte für Option 3 (Retranslation)",
     )
     args = parser.parse_args()
-    patch_gme(
-        args.original_gme, args.media_dir, args.output_gme,
-        voice=args.voice, lang=args.lang,
-        max_diff=args.max_diff,
-        speakers_json=args.speakers_json,
-        transcripts_dir=args.transcripts_dir,
-    )
+    try:
+        patch_gme(
+            args.original_gme, args.media_dir, args.output_gme,
+            voice=args.voice, lang=args.lang,
+            max_diff=args.max_diff,
+            speakers_json=args.speakers_json,
+            transcripts_dir=args.transcripts_dir,
+        )
+    except ClaudeBlocked as e:
+        sys.exit(f"\n⛔ {e}")
