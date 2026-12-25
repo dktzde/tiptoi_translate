@@ -851,7 +851,7 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
         if offset_to_canonical[orig_off] != i or orig_len == 0:
             continue
         original = xor_codec(data[orig_off:orig_off + orig_len], xor)
-        if canonical_audio[i][:4] != original[:4]:
+        if canonical_audio[i][:4] not in (b"OggS", original[:4]):
             print(f"  ⚠ idx={i}: Audio ungültig → Original bleibt erhalten", flush=True)
             canonical_audio[i] = original
             for entry in log_entries:

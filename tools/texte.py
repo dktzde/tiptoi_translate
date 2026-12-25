@@ -53,14 +53,19 @@ def export(buch: str) -> None:
     alt = {}
     if (out / "texte.json").exists():
         alt = {x["de"]: x["nr"] for x in json.loads((out / "texte.json").read_text(encoding="utf-8"))}
+    # Alle je vergebenen Nummern, damit keine für einen anderen Text wiederverwendet wird
+    if (out / "nummern.json").exists():
+        alt = json.loads((out / "nummern.json").read_text(encoding="utf-8")) | alt
     naechste = max(alt.values(), default=0) + 1
     liste = []
     for de, t in texte.items():
         nr = alt.get(de)
         if nr is None:
             nr, naechste = naechste, naechste + 1
+            alt[de] = nr
         liste.append({"nr": nr, "de": de, **t})
     liste.sort(key=lambda x: x["nr"])
+    (out / "nummern.json").write_text(json.dumps(alt, ensure_ascii=False, indent=0), encoding="utf-8")
     (out / "texte.json").write_text(json.dumps(liste, ensure_ascii=False, indent=0), encoding="utf-8")
     (out / "texte.tsv").write_text(
         "".join(f"{x['nr']}\t{x['d']:.1f}\t{x['de']}\n" for x in liste), encoding="utf-8")

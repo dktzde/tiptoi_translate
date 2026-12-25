@@ -13,10 +13,10 @@ index fcf926f..9487778 100644
               any.hashable ==1.4.2.0,
 diff --git a/src/BinaryPath.hs b/src/BinaryPath.hs
 new file mode 100644
-index 0000000..4feb4fc
+index 0000000..afccf83
 --- /dev/null
 +++ b/src/BinaryPath.hs
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,28 @@
 +{-# LANGUAGE RecordWildCards #-}
 +module BinaryPath where
 +
@@ -32,9 +32,10 @@ index 0000000..4feb4fc
 +binariesWithPath :: String -> String -> Binaries -> [(String, BC.ByteString)]
 +binariesWithPath directory subdir binaries = map f binaries
 +  where
-+    f (desc, binary) = (printf "%s/%s/%s" directory subdir (map safe (BC.unpack desc)), binary)
++    f (desc, binary) = (printf "%s/%s/%s" directory subdir (safe (BC.unpack desc)), binary)
 +    -- the name comes from the GME file: never let it leave the output directory
-+    safe c = if c `elem` "/\\" then '_' else c
++    safe name | any (`elem` "/\\") name = error ("Binary name contains a path separator: " ++ show name)
++              | otherwise = name
 +
 +allBinariesWithPath :: String -> TipToiFile -> [(String, BC.ByteString)]
 +allBinariesWithPath directory (TipToiFile {..}) =
@@ -45,7 +46,7 @@ index 0000000..4feb4fc
 +    binariesWithPath directory "main3202N"  ttBinaryMain3202N ++
 +    binariesWithPath directory "main3203L"  ttBinaryMain3203L
 diff --git a/src/Commands.hs b/src/Commands.hs
-index f437e33..890c7db 100644
+index f437e33..e3261d6 100644
 --- a/src/Commands.hs
 +++ b/src/Commands.hs
 @@ -36,6 +36,7 @@ import OidTableSVG
@@ -56,7 +57,7 @@ index f437e33..890c7db 100644
  
  -- Main commands
  
-@@ -58,27 +59,21 @@ dumpAudioTo directory file = do
+@@ -58,27 +59,18 @@ dumpAudioTo directory file = do
  
  dumpBinariesTo :: FilePath -> FilePath -> IO ()
  dumpBinariesTo directory file = do
@@ -77,19 +78,21 @@ index f437e33..890c7db 100644
      createDirectoryIfMissing False directory
 -    forM_ binaries $ \(n,(desc,binary)) -> do
 -        let filename = printf "%s/%d_%s" directory (n::Int) (BC.unpack desc)
+-        if B.null binary
+-        then do
+-            printf "Skipping empty file %s...\n" filename
+-        else do
+-            B.writeFile filename binary
+-            printf "Dumped binary %s from block %d as %s\n" (BC.unpack desc) n filename
 +    forM_ binaries $ \(filename, binary) -> do
 +        createDirectoryIfMissing False (takeDirectory filename)
-         if B.null binary
-         then do
-             printf "Skipping empty file %s...\n" filename
-         else do
-             B.writeFile filename binary
--            printf "Dumped binary %s from block %d as %s\n" (BC.unpack desc) n filename
-+            printf "Dumped binary %s\n" filename
++        -- also write empty ones: the exported YAML refers to every entry
++        B.writeFile filename binary
++        printf "Dumped binary %s\n" filename
  
  dumpScripts :: Conf -> Bool -> Maybe Int -> FilePath -> IO ()
  dumpScripts conf raw sel file = do
-@@ -119,13 +114,13 @@ dumpInfo conf file = do
+@@ -119,13 +111,13 @@ dumpInfo conf file = do
      printf "Audio table entries: %d\n" (length ttAudioFiles)
      printf "Audio table copy: %s\n" (show ttAudioFilesDoubles)
      printf "Binary tables entries: %d/%d/%d\n"

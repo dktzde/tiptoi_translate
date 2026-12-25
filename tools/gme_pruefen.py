@@ -29,6 +29,6 @@ o,l=E1[0] if E1 else seg[0]; key=next(k for k in range(256) if bytes(c if c in(0
 tr=bytes(c if c in(0,0xff,key,key^0xff) else c^key for c in range(256)); ch=[s for s in seg if a[s[0]:sum(s)]!=b[s[0]:sum(s)]]
 print("Key",hex(key),"geänderte Spuren",len(ch),"unverändert",len(seg)-len(ch))
 def dec(s):
-    raw=b[s[0]:sum(s)].translate(tr); r=subprocess.run(["ffmpeg","-v","error","-i","pipe:0","-f","s16le","-ac","1","-ar","8000","pipe:1"],input=raw,capture_output=True); return s,raw[:4]==b"OggS",len(r.stdout)/16000,r.stderr.decode()[:120]
+    raw=b[s[0]:sum(s)].translate(tr); r=subprocess.run(["ffmpeg","-v","error","-i","pipe:0","-f","s16le","-ac","1","-ar","8000","pipe:1"],input=raw,capture_output=True); return s,raw[:4]==b"OggS",len(r.stdout)/16000,r.stderr.decode(errors="replace")[:120],r.returncode
 with ThreadPoolExecutor(3) as ex: R=list(ex.map(dec,ch))
-bad=[r for r in R if not r[1] or r[2]<.05]; err=[r for r in R if r[3]]; chk("geänderte OGGs dekodierbar",not bad,bad[:5]); print("ffmpeg-Hinweise:",len(err),err[:3]); print("GESAMT","PASS" if ok else "FAIL")
+bad=[r for r in R if not r[1] or r[2]<.05 or r[4]]; err=[r for r in R if r[3]]; chk("geänderte OGGs dekodierbar",not bad,bad[:5]); print("ffmpeg-Hinweise:",len(err),err[:3]); print("GESAMT","PASS" if ok else "FAIL"); sys.exit(not ok)

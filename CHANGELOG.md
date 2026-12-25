@@ -15,6 +15,14 @@
 - Leere Antworten von Claude brechen den Lauf nicht mehr ab: Die Texte werden einzeln angefragt, was dann noch fehlt, wird
   gemeldet und beim nächsten Start erneut versucht. Fertige Antworten eines Stapels werden vorher gesichert
 - `BATCH_MAX_CHARS` 1600 → 6000: weniger Aufrufe
+- `gme_pruefen.py`: meldet ffmpeg bei einer Spur einen Fehler, gilt sie nicht mehr als bestanden;
+  der Rückgabewert ist bei `GESAMT FAIL` jetzt 1
+- `texte.py`: Nummern entfernter Texte werden nicht neu vergeben (`nummern.json`)
+- `repack_tttool.py`: Übersetzungen der 2. Tontabelle gehen nicht mehr verloren, wenn sich mehrere Einträge eine Spur teilen
+- Same-length-Patcher: OGG-Ersatz für WAV-Originale wird angenommen
+- Notebook v24: unvollständige `speakers.json` wird erkannt und neu erzeugt
+- `tttool_binaries.patch`: Programmnamen mit Pfadzeichen werden abgelehnt, leere Programme mit ausgegeben
+- Neu: `docs/tttool-bauen-und-benutzen.md`
 - README neu geschrieben (kürzer, Schnellstart zuerst), Stimmentabellen nach `docs/voices.md`
 - Backup: `backup/pipeline_v41.py`
 

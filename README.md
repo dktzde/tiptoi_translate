@@ -51,7 +51,7 @@ unzip the result into `03_transcripts/{book}/`.
 |---|---|---|
 | `--use-patcher-sl` | **books with games, recommended** | Every new track gets exactly the size of the old one. Tables and game programs stay byte-identical. |
 | *(no option)* | books without games | `tttool assemble`, tracks may have any length |
-| `repack_tttool.py` | experimental | Rebuilds everything including games, tracks may have any length. Needs a tttool built from source: `tools/tttool_bauen.sh` |
+| `repack_tttool.py` | experimental | Rebuilds everything including games, tracks may have any length. Needs a tttool built from source, see [how to build and use it](docs/tttool-bauen-und-benutzen.md) (German) |
 
 ### Options
 
