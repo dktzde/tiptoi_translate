@@ -316,6 +316,8 @@ def _shorten_translate(de_text: str, target_chars: int, lang: str) -> str | None
     cfg = LANG_CONFIG.get(lang, LANG_CONFIG["fr"])
     try:
         return ask_claude(cfg["shorten_prompt"].format(target_chars=target_chars), de_text)
+    except ClaudeBlocked:
+        raise   # weitere Anfragen wären zwecklos → Lauf abbrechen
     except ClaudeError as e:
         print(f"    ⚠ {e}")
         return None
@@ -389,16 +391,32 @@ def _batch_retranslate(
     lang: str,
     batch_size: int = 20,
     max_chars_per_batch: int = 1000,
+    cache_file: Path | None = None,
 ) -> dict[int, str | None]:
     """Batch-Übersetzung via Claude: max 20 Einträge ODER 1000 Zeichen pro Aufruf.
 
     entries: [{'idx': int, 'de_text': str, 'orig_len': int, 'new_len': int}, ...]
+    cache_file: Zwischenstand, damit ein Abbruch (Kontingent leer) fertige Kürzungen nicht verliert.
     Returns: {idx: fr_text | None}
     """
     cfg = LANG_CONFIG.get(lang, LANG_CONFIG["fr"])
     system_msg = cfg.get("batch_prompt", cfg["shorten_prompt"].replace(" {target_chars} Zeichen", ""))
 
     results: dict[int, str | None] = {}
+
+    def target_len(entry: dict) -> int:
+        pct = min(0.90, max(0.65, (entry["orig_len"] / entry["new_len"]) * 4.0))
+        return max(10, int(len(entry["de_text"]) * pct))
+
+    def key(entry: dict) -> str:
+        return f"{lang}|{target_len(entry)}|{entry['de_text']}"
+
+    cache: dict[str, str] = {}
+    if cache_file and cache_file.exists():
+        try:
+            cache = json.loads(cache_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cache = {}
 
     # Batches bilden: max batch_size Einträge ODER max_chars_per_batch Zeichen
     batches: list[list[dict]] = []
@@ -407,6 +425,9 @@ def _batch_retranslate(
     for entry in entries:
         if not entry.get("de_text"):
             results[entry["idx"]] = None
+            continue
+        if key(entry) in cache:
+            results[entry["idx"]] = cache[key(entry)]
             continue
         tlen = len(entry["de_text"])
         if cur and (len(cur) >= batch_size or cur_chars + tlen > max_chars_per_batch):
@@ -426,12 +447,9 @@ def _batch_retranslate(
               flush=True)
 
         # User-Nachricht mit nummerierten Einträgen + Zeichenziel
-        lines, targets = [], []
+        lines = []
         for n, entry in enumerate(batch, 1):
-            target_pct = min(0.90, max(0.65, (entry["orig_len"] / entry["new_len"]) * 4.0))
-            target_chars = max(10, int(len(entry["de_text"]) * target_pct))
-            targets.append(target_chars)
-            lines.append(f"[{n}] (Ziel: ~{target_chars} Zeichen) {entry['de_text']}")
+            lines.append(f"[{n}] (Ziel: ~{target_len(entry)} Zeichen) {entry['de_text']}")
         user_msg = "\n".join(lines)
 
         print(f"\n--- Claude System ---\n{system_msg}")
@@ -447,16 +465,19 @@ def _batch_retranslate(
 
         if response_text:
             print(f"\n--- Claude Response ---\n{response_text}", flush=True)
-            for line in response_text.split("\n"):
-                m = re.match(r'^\[(\d+)\]\s*(.+)$', line.strip())
-                if m:
-                    n = int(m.group(1))
-                    text = m.group(2).strip()
-                    if 1 <= n <= len(batch):
-                        results[batch[n - 1]["idx"]] = text
-            for entry, target_chars in zip(batch, targets):   # in der Antwort vergessene einzeln nachholen
-                if not results.get(entry["idx"]):
-                    results[entry["idx"]] = _shorten_translate(entry["de_text"], target_chars, lang)
+            # Ein Eintrag darf über mehrere Zeilen gehen
+            for m in re.finditer(r'^[ \t]*\[(\d+)\](.*?)(?=^[ \t]*\[\d+\]|\Z)', response_text, re.M | re.S):
+                n, text = int(m.group(1)), " ".join(m.group(2).split())
+                if text and 1 <= n <= len(batch):
+                    results[batch[n - 1]["idx"]] = text
+            try:
+                for entry in batch:   # in der Antwort vergessene einzeln nachholen
+                    if not results.get(entry["idx"]):
+                        results[entry["idx"]] = _shorten_translate(entry["de_text"], target_len(entry), lang)
+            finally:   # auch bei Abbruch sichern
+                cache.update({key(e): results[e["idx"]] for e in batch if results.get(e["idx"])})
+                if cache_file:
+                    cache_file.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
         else:
             print(f"  ⚠ Batch {batch_num}: kein Ergebnis")
             for entry in batch:
@@ -758,7 +779,8 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
     # ── Batch-Retranslation (Pipeline-Modus) ──────────────────────────────────
     if pending_retranslate:
         print(f"\n  Batch-Retranslation: {len(pending_retranslate)} Einträge...", flush=True)
-        translations = _batch_retranslate(pending_retranslate, lang)
+        cache_file = Path(output_gme).with_suffix(".kuerzungen.json")
+        translations = _batch_retranslate(pending_retranslate, lang, cache_file=cache_file)
 
         retranslated_ok = 0
         for item in pending_retranslate:
@@ -836,6 +858,7 @@ def patch_gme(original_gme: Path, media_dir: Path, output_gme: Path,
         print(f"shift=0 ✓ (Spieldaten unverändert)")
 
     output_gme.write_bytes(bytes(result))
+    output_gme.with_suffix(".kuerzungen.json").unlink(missing_ok=True)   # Zwischenstand nicht mehr nötig
     print(f"Ausgabe: {output_gme}")
 
     # ── Log schreiben ──

@@ -19,6 +19,7 @@ backup/
 06_output/*.gmex
 06_output/uebertragen_*/
 06_output/temp/
+06_output/*.kuerzungen.json
 
 # ── Testdaten ─────────────────────────────────────────────────────
 model_test/WWW_Unser_Wald/

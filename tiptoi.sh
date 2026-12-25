@@ -1,4 +1,4 @@
 #!/bin/bash
-cd "$(dirname "$0")"
-source .venv/bin/activate
-python pipeline.py "$@"
+# Startet die Pipeline mit der eigenen Python-Umgebung; relative Pfade gelten ab dem aktuellen Ordner
+dir="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)" || exit 1
+exec "$dir/.venv/bin/python" "$dir/pipeline.py" "$@"
