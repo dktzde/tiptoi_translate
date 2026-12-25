@@ -1,5 +1,13 @@
 # Changelog – gme_patch_same_lenght.py
 
+## v12 – 2026-12-24
+
+### Claude statt Mistral
+
+- Kürzen und Nachübersetzen (Menü-Option 3 und automatisch im Pipeline-Modus) läuft über `claude -p`
+  (`claude_cli.py` im Hauptordner), `MISTRAL_API_KEY` entfällt. Gilt auch für `retranslate_oversized.py`
+- Backup: `backup/gme_patch_same_lenght_v11.py`
+
 ## v11 – 2026-12-24
 
 ### Stumme Spuren behoben, Größenanpassung neu

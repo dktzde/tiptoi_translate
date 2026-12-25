@@ -5,7 +5,7 @@ Workflow pro Audiodatei:
   1. GME entpacken      (tttool)
   2. Pro OGG-Datei:
      a) Transkribieren  (faster-whisper, DE) → txt
-     b) Übersetzen      (Mistral API, DE→Zielsprache) → txt
+     b) Übersetzen      (claude -p, DE→Zielsprache) → txt
      c) TTS generieren  (edge-tts)          → mp3
      d) OGG konvertieren (ffmpeg)           → ogg
   3. GME neu packen     (tttool)
@@ -20,12 +20,10 @@ Verwendung:
   python pipeline.py 01_input/buch.gme --no-fast-tts   Zufällige TTS-Pausen aktivieren (Standard: aus)
 """
 
-import os
 import gc
 import re
 import sys
 import json
-import time
 import random
 import struct
 import asyncio
@@ -44,7 +42,8 @@ from dotenv import load_dotenv
 import emoji
 import edge_tts
 from faster_whisper import WhisperModel
-from mistralai import Mistral
+
+from claude_cli import ClaudeEmpty, ClaudeError, ClaudeTruncated, ask_claude
 
 load_dotenv()
 
@@ -59,11 +58,11 @@ COLAB_DIR       = BASE_DIR / "07_colab_upload"
 TTTOOL          = "tttool"
 DEFAULT_LANGUAGE = "fr"
 DEFAULT_WHISPER  = "small"
-PIPELINE_VERSION     = "v41"  # wird an alle erzeugten Dateinamen angehängt
+PIPELINE_VERSION     = "v42"  # wird an alle erzeugten Dateinamen angehängt
 NOISE_MIX_MIN_SEC    = 0.5    # Geräusch vorne < dieser Wert → kein Mix, nur TTS
 NOISE_TAIL_MIN_SEC   = 1.2    # Geräusch hinten: kürzere Reste sind meist abgeschnittene deutsche Wörter
 TTS_PARALLEL         = 4      # gleichzeitige edge-tts-Anfragen (nur mit --fast-tts)
-BATCH_MAX_CHARS      = 1600   # Übersetzungs-Batch: max. Zeichen pro Mistral-Anfrage
+BATCH_MAX_CHARS      = 6000   # Übersetzungs-Batch: max. Zeichen pro Anfrage an claude -p
 MIN_RESUME_VERSION   = 29     # v29-Transkripte weiterhin gültig (kein Whisper-Neulauf)
                                # Dateien älter als v{MIN_RESUME_VERSION} werden ignoriert
                                # v30: --skip-assemble Flag (für gme_patch.py Workflow)
@@ -78,6 +77,7 @@ MIN_RESUME_VERSION   = 29     # v29-Transkripte weiterhin gültig (kein Whisper-
                                # v39: _ts.json-Resume über Versionen hinweg, BATCH_MAX_CHARS 1600
                                # v40: Tonspuren, die nur in der 2. Audiotabelle stehen, werden mitübersetzt
                                # v41: TTS parallel, Stille gekürzt, Mix vorne+hinten nutzt TTS statt Original
+                               # v42: Übersetzung über claude -p statt Mistral API
 
 # Tiptoi-kompatibles OGG-Format (Mono, 22050 Hz)
 OGG_CHANNELS   = "1"
@@ -105,10 +105,9 @@ LANG_CONFIG = {
             "fr-BE-GerardNeural",                  # 6 – m, belgisch
             "fr-CH-FabriceNeural",                 # 7 – m, Schweizer FR
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.8,
         "suffix": "_fr",
         "label": "FR",
+        "ziel": "Französische",
         "system_prompt": (
             "Tu es un traducteur pour livres enfants. "
             "Traduis le texte allemand suivant en français naturel et adapté aux enfants. "
@@ -126,10 +125,9 @@ LANG_CONFIG = {
             "de-DE-ConradNeural",                  # 6 – m, Hochdeutsch
             "de-DE-KatjaNeural",                   # 7 – f, Hochdeutsch
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.3,
         "suffix": "_ch",
         "label": "CH",
+        "ziel": "Schweizerdeutsche",
         "system_prompt": (
             "Übersetze die folgenden Tiptoi-Sätze in natürliches Schweizerdeutsch "
             "(Berner Dialekt), verwende einfache Wörter für Kinder und schreibe es so, "
@@ -148,10 +146,9 @@ LANG_CONFIG = {
             "de-CH-JanNeural",                     # 6 – m
             "de-AT-IngridNeural",                  # 7 – f
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.3,
         "suffix": "_vo",
         "label": "VO",
+        "ziel": "Vogtländische",
         "system_prompt": (
             "Du bist ein Übersetzer für Kinderbücher. Übersetze den folgenden "
             "hochdeutschen Text ins Vogtländische (sächsisch-vogtländischer Dialekt). "
@@ -182,10 +179,9 @@ LANG_CONFIG = {
             "de-DE-ConradNeural",                  # 6 – m
             "de-DE-KatjaNeural",                   # 7 – f
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.3,
         "suffix": "_by",
         "label": "BY",
+        "ziel": "Bairische",
         "system_prompt": (
             "Du bist ein Übersetzer für Kinderbücher. Übersetze den folgenden "
             "hochdeutschen Text ins Bairische (Oberbairisch, Münchner Raum). "
@@ -218,10 +214,9 @@ LANG_CONFIG = {
             "de-AT-JonasNeural",                   # 6 – m
             "de-CH-LeniNeural",                    # 7 – f
         ],
-        "model": "magistral-medium-latest",
-        "temperature": 0.3,
         "suffix": "_nd",
         "label": "ND",
+        "ziel": "Plattdeutsche",
         "system_prompt": (
             "Du bist ein Übersetzer für Kinderbücher. Übersetze den folgenden "
             "hochdeutschen Text ins Plattdeutsche (Nordniederdeutsch / Hamburger Platt). "
@@ -268,20 +263,20 @@ _MD_RE = re.compile(
 )
 
 _PREAMBLE_RE = re.compile(
-    r'(Bien s.r|je suis pr.t .* traduire|Voici la traduction|'
+    r'(^\s*Bien s.r\W+voici|je suis pr.t .* traduire|Voici la traduction|'
     r'Ich bin bereit|Hier ist die .bersetzung|Here is the translation)',
     re.IGNORECASE,
 )
 
 def _clean_translation(text: str) -> str:
     """Entfernt Markdown-Formatierung und Emojis aus Übersetzungstext vor TTS.
-    Gibt leeren String zurück wenn der Text nur ein Mistral-Preamble ohne echten Inhalt ist."""
+    Gibt leeren String zurück wenn der Text nur eine Einleitung ohne echten Inhalt ist."""
     cleaned = emoji.replace_emoji(text, replace='')  # Unicode-Emojis entfernen
     cleaned = _MD_RE.sub('', cleaned)
     cleaned = re.sub(r':[a-z_]+:', '', cleaned)       # :emoji_name: Kurzform entfernen
     cleaned = re.sub(r'\s*[–—]\s*', ', ', cleaned)   # Gedankenstrich → Sprechpause
     cleaned = re.sub(r'\s+', ' ', cleaned).strip()
-    # Mistral-Preamble ohne echten Inhalt (z.B. "Voici la traduction : ...") → überspringen
+    # Nur Einleitung ohne echten Inhalt (z.B. "Voici la traduction : ...") → überspringen
     if _PREAMBLE_RE.search(cleaned) and len(cleaned) < 200:
         return ''
     return cleaned
@@ -489,81 +484,22 @@ def transcribe_one(ogg_file: Path, model: WhisperModel, transcript_file: Path) -
     return text
 
 
-# ─── Mistral Response Parsing ─────────────────────────────────────────────────
-
-def _extract_text(content) -> str:
-    """Extrahiert Text aus Mistral-Antwort. Magistral (Reasoning) gibt content
-    als Liste von Blöcken zurück (Objekte mit .type/.text), Standard-Modelle als String."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for block in content:
-            btype = getattr(block, "type", None) or (block.get("type") if isinstance(block, dict) else None)
-            if btype == "thinking":
-                continue
-            text = getattr(block, "text", None) or (block.get("text", "") if isinstance(block, dict) else "")
-            if text:
-                parts.append(text)
-        return "".join(parts)
-    return str(content)
-
-
 # ─── Pro-Datei: Übersetzung ───────────────────────────────────────────────────
 
-def translate_one(text: str, client: Mistral, translation_file: Path, system_prompt: str, model: str, temperature: float | None = None) -> str:
+def translate_one(text: str, translation_file: Path, system_prompt: str) -> str:
     if translation_file.exists():
         return translation_file.read_text(encoding="utf-8")
-
-    if not text.strip():
-        translation_file.write_text("", encoding="utf-8")
-        return ""
-
-    kwargs = dict(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": text},
-        ],
-    )
-    if temperature is not None:
-        kwargs["temperature"] = temperature
-
-    waits = [60, 90, 180]
-    for attempt in range(len(waits) + 1):
-        try:
-            resp = client.chat.complete(**kwargs)
-            translated = _extract_text(resp.choices[0].message.content).strip()
-            translation_file.write_text(translated, encoding="utf-8")
-            return translated
-        except Exception as e:
-            es = str(e)
-            is_retryable = (
-                "429" in es or "rate" in es.lower()
-                or "503" in es or "unreachable" in es.lower()
-                or "backend" in es.lower() or "server error" in es.lower()
-            )
-            if is_retryable and attempt < len(waits):
-                wait = waits[attempt]
-                label = "RATE LIMIT" if ("429" in es or "rate" in es.lower()) else "SERVER ERROR 503"
-                print(f"    ⚠ {label} #{attempt+1} – warte {wait}s ({translation_file.stem})", flush=True)
-                time.sleep(wait)
-            else:
-                raise
-
-    raise RuntimeError("Mistral Fehler: alle Versuche ausgeschöpft")
+    translated = ask_claude(system_prompt, text) if text.strip() else ""
+    translation_file.write_text(translated, encoding="utf-8")
+    return translated
 
 
 # ─── Batch-Übersetzung ────────────────────────────────────────────────────────
 
-BATCH_SEP     = "<<<{i}>>>"   # Trennmarker im Prompt
-
 def translate_batch(
     pending: list[tuple[str, Path]],   # (text, translation_file)
-    client: Mistral,
     system_prompt: str,
-    model: str,
-    temperature: float | None = None,
+    ziel: str,                         # Zielsprache, z.B. "Französische"
 ) -> None:
     """Übersetzt pending-Texte in Batches. Bereits vorhandene Dateien werden übersprungen."""
     already_done = sum(1 for _, f in pending if f.exists())
@@ -600,61 +536,33 @@ def translate_batch(
             f"<<<{i+1}>>>\n{text}" for i, (text, _) in enumerate(batch)
         )
         user_msg = (
-            f"Übersetze jeden der folgenden {len(batch)} Texte einzeln. "
+            f"Übersetze jeden der folgenden {len(batch)} deutschen Texte einzeln ins {ziel}. "
             f"Antworte exakt in diesem Format – behalte die Marker <<<N>>> bei:\n\n{numbered}"
         )
 
-        kwargs: dict = dict(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user",   "content": user_msg},
-            ],
-        )
-        if temperature is not None:
-            kwargs["temperature"] = temperature
-
-        waits = [60, 90, 180]
-        result = ""
-        for attempt in range(len(waits) + 1):
-            try:
-                resp   = client.chat.complete(**kwargs)
-                result = _extract_text(resp.choices[0].message.content)
-                break
-            except Exception as e:
-                es = str(e)
-                is_retryable = (
-                    "429" in es or "rate" in es.lower()
-                    or "503" in es or "unreachable" in es.lower()
-                    or "backend" in es.lower() or "server error" in es.lower()
-                )
-                if is_retryable and attempt < len(waits):
-                    wait = waits[attempt]
-                    label = "RATE LIMIT" if ("429" in es or "rate" in es.lower()) else "SERVER ERROR 503"
-                    print(f"  ⚠ {label} #{attempt+1} – warte {wait}s (Batch {b_num})", flush=True)
-                    time.sleep(wait)
-                else:
-                    raise
+        try:
+            result = ask_claude(system_prompt, user_msg)
+        except (ClaudeTruncated, ClaudeEmpty) as e:
+            print(f"  ⚠ Batch {b_num}: {e} → Texte einzeln", flush=True)
+            result = ""
 
         # ─── Antwort parsen ───────────────────────────────────────────────────
-        parsed_ok = 0
-        for i, (text, translation_file) in enumerate(batch):
-            marker      = f"<<<{i+1}>>>"
-            next_marker = f"<<<{i+2}>>>"
-            start = result.find(marker)
-            if start == -1:
-                # Fallback: Einzelaufruf
-                print(f"  ⚠ Marker fehlt für {translation_file.stem} – Einzelaufruf", flush=True)
-                translate_one(text, client, translation_file, system_prompt, model, temperature)
-                continue
-            start += len(marker)
-            end = result.find(next_marker, start) if i + 1 < len(batch) else len(result)
-            translated = result[start:end].strip()
-            translation_file.write_text(translated, encoding="utf-8")
-            parsed_ok += 1
+        antworten = {int(n): a.strip() for n, a in re.findall(r"<<<(\d+)>>>(.*?)(?=<<<\d+>>>|\Z)", result, re.S)}
+        fehlend = []
+        for i, (text, translation_file) in enumerate(batch, 1):   # erst alles Brauchbare sichern
+            if antworten.get(i):
+                translation_file.write_text(antworten[i], encoding="utf-8")
+            else:
+                fehlend.append((text, translation_file))
+        parsed_ok = len(batch) - len(fehlend)
+        for text, translation_file in fehlend:   # fehlt oder leer → Einzelaufruf
+            print(f"  ⚠ Keine Antwort für {translation_file.stem} – Einzelaufruf", flush=True)
+            try:
+                translate_one(text, translation_file, system_prompt)
+            except (ClaudeTruncated, ClaudeEmpty) as e:
+                print(f"  ⚠ {translation_file.stem}: {e} – bleibt offen, beim nächsten Start neuer Versuch", flush=True)
 
         print(f"  Batch {b_num}/{total_batches}: {parsed_ok}/{len(batch)} OK", flush=True)
-        time.sleep(0.5)
 
 
 # ─── Pro-Datei: TTS ───────────────────────────────────────────────────────────
@@ -855,7 +763,7 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
             print()
             print(f"  ZIP entpacken nach:")
             print(f"    03_transcripts/{book}/")
-            print(f"  (Übersetzung Schritt 4 läuft danach automatisch lokal via Mistral)")
+            print(f"  (Übersetzung Schritt 4 läuft danach automatisch lokal mit claude -p)")
             print()
             print(f"  Danach erneut starten:")
             print(f"    python pipeline.py \"{gme_path}\" --language {language}")
@@ -928,7 +836,7 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
 
         pending_translation.append((text, translation_f))
 
-    # Whisper-Modell aus RAM freigeben bevor Mistral startet
+    # Whisper-Modell aus RAM freigeben bevor die Übersetzung startet
     del whisper
     gc.collect()
 
@@ -946,17 +854,9 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
         print(f"  {', '.join(_parts)}.", flush=True)
     print(f"  Whisper-Modell aus RAM entladen.", flush=True)
 
-    # Schritt 4: Pass 3 – Batch-Übersetzung (Mistral)
-    api_key = os.getenv("MISTRAL_API_KEY")
-    if not api_key:
-        raise EnvironmentError("MISTRAL_API_KEY fehlt – bitte .env ausfüllen")
-    mistral = Mistral(api_key=api_key)
-
-    print(f"\n── Schritt 4: Pass 3 – Batch-Übersetzung (Mistral) ──")
-    translate_batch(
-        pending_translation, mistral,
-        cfg["system_prompt"], cfg["model"], cfg.get("temperature"),
-    )
+    # Schritt 4: Pass 3 – Batch-Übersetzung (claude -p)
+    print(f"\n── Schritt 4: Pass 3 – Batch-Übersetzung (claude -p) ──")
+    translate_batch(pending_translation, cfg["system_prompt"], cfg["ziel"])
 
     # Schritt 5: Pass 4 – TTS + OGG pro Datei
     # Alte falsche TTS-Dateien für Geräusch/Copyright-Stems aufräumen
@@ -1091,7 +991,7 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
         from gme_patch_same_lenght import patch_gme as _patch_gme_sl
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         out_gme = OUTPUT_DIR / f"{book}{cfg['suffix']}_sl_{PIPELINE_VERSION}.gme"
-        # max_diff=inf: niemals interaktives Menü → Retranslation (Mistral) → Truncate
+        # max_diff=inf: niemals interaktives Menü → Retranslation (claude -p) → Truncate
         # Alle 5 LANG_CONFIG-Sprachen erlaubt; Fallback auf 'fr' wenn unbekannt
         sl_lang = language if language in LANG_CONFIG else "fr"
         _patch_gme_sl(
@@ -1166,7 +1066,7 @@ def main():
     parser.add_argument(
         "--offline",
         action="store_true",
-        help="Alles lokal ausführen (Whisper + Mistral), kein Colab-Pause",
+        help="Alles lokal ausführen (Whisper), keine Colab-Pause",
     )
     parser.add_argument(
         "--use-patcher",
@@ -1193,7 +1093,10 @@ def main():
         help="Zufällige Pausen zwischen TTS-Anfragen überspringen (Standard: an). --no-fast-tts aktiviert die Pausen.",
     )
     args = parser.parse_args()
-    asyncio.run(run(Path(args.gme), args.language, args.voice, args.whisper_model, args.limit, args.skip_assemble, args.offline, args.use_patcher, args.use_patcher_sl, args.min_k, args.fast_tts))
+    try:
+        asyncio.run(run(Path(args.gme), args.language, args.voice, args.whisper_model, args.limit, args.skip_assemble, args.offline, args.use_patcher, args.use_patcher_sl, args.min_k, args.fast_tts))
+    except ClaudeError as e:
+        sys.exit(f"\n✗ Übersetzung abgebrochen: {e}\n  Später denselben Befehl erneut starten, fertige Schritte werden übersprungen.")
 
 
 if __name__ == "__main__":

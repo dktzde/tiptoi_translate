@@ -1,5 +1,31 @@
 # Changelog – pipeline.py / Skripte / Notebooks
 
+## pipeline.py v42 – 2026-12-24
+### Übersetzung mit Claude statt Mistral
+- Neu: `claude_cli.py` ruft `claude -p` auf, ohne Werkzeuge und ohne Projektkontext. Es gilt die Anmeldung von
+  Claude Code, ein API-Schlüssel ist nicht nötig. Modell über `TIPTOI_CLAUDE_MODEL` (Standard `sonnet`)
+- `pipeline.py`, `gme_patch_same_lenght.py` (v12) und `retranslate_oversized.py` nutzen es, `mistralai` und
+  `MISTRAL_API_KEY` entfallen
+- Sind alle Texte schon übersetzt, braucht die Pipeline keinen Übersetzungsdienst mehr
+- Ist das Kontingent aufgebraucht, `claude` nicht angemeldet oder veraltet, bricht der Lauf sofort mit Meldung ab
+  (auch beim Packen, statt gekürzten Ton als fertig auszugeben); ein neuer Start setzt dort fort
+- Beim Packen bleiben fertige Kürzungen nach einem Abbruch erhalten, auch bei Option 3 im Menü (`06_output/*.kuerzungen.json`)
+- `tiptoi.sh` liegt jetzt im Repo und lässt sich aus jedem Ordner starten
+- **Bug:** Kurze Texte mit „bien sûr“ galten als Einleitung der KI und wurden nicht vertont
+- Leere Antworten von Claude brechen den Lauf nicht mehr ab: Die Texte werden einzeln angefragt, was dann noch fehlt, wird
+  gemeldet und beim nächsten Start erneut versucht. Fertige Antworten eines Stapels werden vorher gesichert
+- `BATCH_MAX_CHARS` 1600 → 6000: weniger Aufrufe
+- `gme_pruefen.py`: meldet ffmpeg bei einer Spur einen Fehler, gilt sie nicht mehr als bestanden;
+  der Rückgabewert ist bei `GESAMT FAIL` jetzt 1
+- `texte.py`: Nummern entfernter Texte werden nicht neu vergeben (`nummern.json`)
+- `repack_tttool.py`: Übersetzungen der 2. Tontabelle gehen nicht mehr verloren, wenn sich mehrere Einträge eine Spur teilen
+- Same-length-Patcher: OGG-Ersatz für WAV-Originale wird angenommen
+- Notebook v24: unvollständige `speakers.json` wird erkannt und neu erzeugt
+- `tttool_binaries.patch`: Programmnamen mit Pfadzeichen werden abgelehnt, leere Programme mit ausgegeben
+- Neu: `docs/tttool-bauen-und-benutzen.md`
+- README neu geschrieben (kürzer, Schnellstart zuerst), Stimmentabellen nach `docs/voices.md`
+- Backup: `backup/pipeline_v41.py`
+
 ## pipeline.py v41 – 2026-12-24
 ### Schnellere Vertonung, bessere Qualität bei gleicher Länge, Mix-Fehler behoben
 - MP3s werden mit `--fast-tts` parallel erzeugt (`TTS_PARALLEL = 4`)

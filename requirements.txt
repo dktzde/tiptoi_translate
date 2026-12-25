@@ -1,6 +1,5 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 faster-whisper
-mistralai<2
 edge-tts>=7.4.2
 python-dotenv
 emoji

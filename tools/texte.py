@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Übersetzen ohne Mistral: Texte als nummerierte Liste ausgeben und Übersetzung einlesen.
+"""Übersetzen von Hand: Texte als nummerierte Liste ausgeben und Übersetzung einlesen.
 
   python tools/texte.py export BUCH          → 04_translated/BUCH/texte.tsv  (nr, Sekunden, deutsch)
   python tools/texte.py import BUCH fr       → prüft 04_translated/BUCH/fr_*.tsv
@@ -53,14 +53,21 @@ def export(buch: str) -> None:
     alt = {}
     if (out / "texte.json").exists():
         alt = {x["de"]: x["nr"] for x in json.loads((out / "texte.json").read_text(encoding="utf-8"))}
+    # Alle je vergebenen Nummern, damit keine für einen anderen Text wiederverwendet wird
+    if (out / "nummern.json").exists():
+        alt = json.loads((out / "nummern.json").read_text(encoding="utf-8")) | alt
     naechste = max(alt.values(), default=0) + 1
     liste = []
     for de, t in texte.items():
         nr = alt.get(de)
         if nr is None:
             nr, naechste = naechste, naechste + 1
+            alt[de] = nr
         liste.append({"nr": nr, "de": de, **t})
     liste.sort(key=lambda x: x["nr"])
+    teil = out / "nummern.json.part"   # erst fertig schreiben, dann ersetzen: ein Abbruch zerstört die Liste nicht
+    teil.write_text(json.dumps(alt, ensure_ascii=False, indent=0), encoding="utf-8")
+    teil.replace(out / "nummern.json")
     (out / "texte.json").write_text(json.dumps(liste, ensure_ascii=False, indent=0), encoding="utf-8")
     (out / "texte.tsv").write_text(
         "".join(f"{x['nr']}\t{x['d']:.1f}\t{x['de']}\n" for x in liste), encoding="utf-8")
