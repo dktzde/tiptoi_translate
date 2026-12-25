@@ -65,7 +65,9 @@ def export(buch: str) -> None:
             alt[de] = nr
         liste.append({"nr": nr, "de": de, **t})
     liste.sort(key=lambda x: x["nr"])
-    (out / "nummern.json").write_text(json.dumps(alt, ensure_ascii=False, indent=0), encoding="utf-8")
+    teil = out / "nummern.json.part"   # erst fertig schreiben, dann ersetzen: ein Abbruch zerstört die Liste nicht
+    teil.write_text(json.dumps(alt, ensure_ascii=False, indent=0), encoding="utf-8")
+    teil.replace(out / "nummern.json")
     (out / "texte.json").write_text(json.dumps(liste, ensure_ascii=False, indent=0), encoding="utf-8")
     (out / "texte.tsv").write_text(
         "".join(f"{x['nr']}\t{x['d']:.1f}\t{x['de']}\n" for x in liste), encoding="utf-8")

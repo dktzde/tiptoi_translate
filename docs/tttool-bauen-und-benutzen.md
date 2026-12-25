@@ -69,6 +69,10 @@ Original und neue Datei mit derselben Folge antippen, `media` und `state` müsse
 
 `tools/gme_pruefen.py` ist hier **nicht** geeignet, es prüft nur Dateien mit unveränderter Länge.
 
+Eine Ausnahme bei `media`: Teilen sich im Original mehrere Nummern der zweiten Tontabelle eine Spur und haben sie jetzt
+eigene Übersetzungen, zeigt der Emulator in der neuen Datei eine andere Nummer an. Das ist kein Fehler, solange `state`
+gleich ist und die Nummern im Original auf dieselbe Spur zeigten.
+
 ## Welches Verfahren wann?
 
 | Verfahren | Tonlänge | Stand |
