@@ -45,6 +45,12 @@ def u32(data: bytes, off: int) -> int:
     return struct.unpack_from("<I", data, off)[0]
 
 
+def binary_count(data: bytes) -> int:
+    """Anzahl der eingebetteten Programme in allen sechs Tabellen des Headers."""
+    offsets = (u32(data, h) for h in (0x90, 0x98, 0xA0, 0xA8, 0xC8, 0xCC))
+    return sum(struct.unpack_from("<H", data, o)[0] for o in offsets if o)
+
+
 def audio_table(data: bytes, header: int, count: int | None = None) -> list[tuple[int, int]]:
     start = u32(data, header)
     if count is None:
@@ -125,6 +131,8 @@ def main() -> None:
         original = export_yaml(tttool, gme, w / "orig.yaml", w)
         run([tttool, "media", "-d", w / "media", gme], w)
         run([tttool, "binaries", "-d", w / "binaries", gme], w)
+        if len(files(w / "binaries")) != binary_count(gme.read_bytes()):
+            sys.exit("Zwei Programme haben denselben Namen, eines ginge verloren → Abbruch")
 
         tracks = {int(m[1]): p for p in (w / "media").iterdir()
                   if (m := re.search(r"_(\d+)\.\w+$", p.name))}

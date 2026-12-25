@@ -18,7 +18,8 @@
 - `gme_pruefen.py`: meldet ffmpeg bei einer Spur einen Fehler, gilt sie nicht mehr als bestanden;
   der Rückgabewert ist bei `GESAMT FAIL` jetzt 1
 - `texte.py`: Nummern entfernter Texte werden nicht neu vergeben (`nummern.json`)
-- `repack_tttool.py`: Übersetzungen der 2. Tontabelle gehen nicht mehr verloren, wenn sich mehrere Einträge eine Spur teilen
+- `repack_tttool.py`: Übersetzungen der 2. Tontabelle gehen nicht mehr verloren, wenn sich mehrere Einträge eine Spur teilen;
+  Abbruch, wenn zwei eingebettete Programme denselben Namen haben
 - Same-length-Patcher: OGG-Ersatz für WAV-Originale wird angenommen
 - Notebook v24: unvollständige `speakers.json` wird erkannt und neu erzeugt
 - `tttool_binaries.patch`: Programmnamen mit Pfadzeichen werden abgelehnt, leere Programme mit ausgegeben
