@@ -9,7 +9,7 @@
 - Sind alle Texte schon übersetzt, braucht die Pipeline keinen Übersetzungsdienst mehr
 - Ist das Kontingent aufgebraucht, `claude` nicht angemeldet oder veraltet, bricht der Lauf sofort mit Meldung ab
   (auch beim Packen, statt gekürzten Ton als fertig auszugeben); ein neuer Start setzt dort fort
-- Beim Packen bleiben fertige Kürzungen nach einem Abbruch erhalten (`06_output/*.kuerzungen.json`)
+- Beim Packen bleiben fertige Kürzungen nach einem Abbruch erhalten, auch bei Option 3 im Menü (`06_output/*.kuerzungen.json`)
 - `tiptoi.sh` liegt jetzt im Repo und lässt sich aus jedem Ordner starten
 - `BATCH_MAX_CHARS` 1600 → 6000: weniger Aufrufe
 - README neu geschrieben (kürzer, Schnellstart zuerst), Stimmentabellen nach `docs/voices.md`
