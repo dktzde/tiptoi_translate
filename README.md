@@ -22,7 +22,7 @@ python3.13 -m venv .venv && source .venv/bin/activate && pip install -r requirem
 ./tiptoi.sh 01_input/book.gme --language fr --use-patcher-sl --offline
 
 # 3. Copy the result to the pen
-#    06_output/book_fr_sl_v42.gme
+#    06_output/book_fr_sl_v46.gme
 ```
 
 If it stops, run the same command again: finished steps are skipped.
@@ -33,10 +33,11 @@ If it stops, run the same command again: finished steps are skipped.
 |---|---|---|
 | 1 | Unpack the GME file | [tttool](https://github.com/entropia/tip-toi-reveng/releases) |
 | 2 | Speech to text, tell the speakers apart | faster-whisper, locally or on Google Colab |
-| 3 | Translate | [Claude Code](https://claude.com/claude-code) (`claude -p`) |
-| 4 | Text to speech, one voice per speaker | edge-tts ([voices](docs/voices.md)) |
-| 5 | Convert to the pen's audio format | ffmpeg |
-| 6 | Pack the new GME file | see "Which way to pack" |
+| 3 | Tell speech from sounds and music, which stay original | Silero VAD, [Demucs model](https://github.com/ZFTurbo/MVSEP-CDX23-Cinematic-Sound-Demixing) (`klang.py`) |
+| 4 | Translate | [Claude Code](https://claude.com/claude-code) (`claude -p`) |
+| 5 | Text to speech, one voice per speaker | edge-tts or Suisse Speech ([voices](docs/voices.md)) |
+| 6 | Convert to the pen's audio format | ffmpeg |
+| 7 | Pack the new GME file | see "Which way to pack" |
 
 **Translation** uses your Claude Code login, no API key needed. Run `claude` once and log in (older installation: `claude update`).
 For another model put `TIPTOI_CLAUDE_MODEL=opus` into `.env` (default: `sonnet`).
@@ -44,6 +45,9 @@ For another model put `TIPTOI_CLAUDE_MODEL=opus` into `.env` (default: `sonnet`)
 **Transcription without a GPU** is slow. Without `--offline` the script stops after unpacking and explains how to use the
 free GPU on Google Colab: open `colab_pipeline_example.ipynb`, fill in `BOOKS`, `VERSION` and `HF_TOKEN`, run all cells and
 unzip the result into `03_transcripts/{book}/`.
+
+**Docker** (x86_64): copy `.env.example` to `.env`, set `TIPTOI_GME`, `TIPTOI_LANGUAGE` and `CLAUDE_CODE_OAUTH_TOKEN`, then
+`docker compose up -d --build`.
 
 ### Which way to pack
 
@@ -57,9 +61,10 @@ unzip the result into `03_transcripts/{book}/`.
 
 | Option | Meaning |
 |---|---|
-| `--language fr\|ch\|vo\|by\|nd` | French, Swiss German, Vogtlandish, Bavarian, Low German (default: `fr`) |
+| `--language fr\|ch\|chs\|vo\|by\|nd` | French, Swiss German, Swiss German via Suisse Speech (paid, real dialect), Vogtlandish, Bavarian, Low German (default: `fr`) |
 | `--limit 10` | test run with the first 10 tracks |
 | `--offline` | transcribe locally instead of on Colab |
+| `--no-sounds` | do not keep sounds, songs and background music (kept by default, see `klang.py`) |
 | `--whisper-model` | `tiny`, `base`, `small`, `medium`, `large-v3-turbo` (default: `small`) |
 | `--voice` | one edge-tts voice for everything |
 | `--skip-assemble` | stop before packing |
@@ -85,7 +90,7 @@ fonctionner.** Projet personnel, sans lien avec Ravensburger ; aucun fichier GME
 ```bash
 python3.13 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
 ./tiptoi.sh 01_input/livre.gme --language fr --use-patcher-sl --offline
-# Résultat : 06_output/livre_fr_sl_v42.gme, à copier sur le stylo
+# Résultat : 06_output/livre_fr_sl_v46.gme, à copier sur le stylo
 ```
 
 - **À installer :** ffmpeg, Python 3.13, [tttool 1.11](https://github.com/entropia/tip-toi-reveng/releases) dans `~/.local/bin`,
@@ -107,7 +112,7 @@ funktionieren weiter.** Persönliches Bastelprojekt ohne Verbindung zu Ravensbur
 ```bash
 python3.13 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
 ./tiptoi.sh 01_input/buch.gme --language fr --use-patcher-sl --offline
-# Ergebnis: 06_output/buch_fr_sl_v42.gme, auf den Stift kopieren
+# Ergebnis: 06_output/buch_fr_sl_v46.gme, auf den Stift kopieren
 ```
 
 - **Installieren:** ffmpeg, Python 3.13, [tttool 1.11](https://github.com/entropia/tip-toi-reveng/releases) nach `~/.local/bin`,

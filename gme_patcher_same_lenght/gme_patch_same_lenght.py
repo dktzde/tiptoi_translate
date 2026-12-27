@@ -39,6 +39,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # claude_cli.py liegt im Hauptordner
 from claude_cli import ClaudeBlocked, ClaudeError, ask_claude, modell
+import suisse_speech
+from suisse_speech import SuisseAbbruch, ist_suisse, synthese
 
 
 # ─── Sprachkonfiguration ─────────────────────────────────────────────────────
@@ -70,6 +72,11 @@ LANG_CONFIG: dict[str, dict] = {
             "[1] traduction\n[2] traduction\n"
             "Aucune explication, aucun commentaire."
         ),
+    },
+    "chs": {   # Suisse Speech, Dialekt und Prompts in suisse_speech.py
+        "voices": suisse_speech.STIMMEN,
+        "shorten_prompt": suisse_speech.KURZ_PROMPT,
+        "batch_prompt": suisse_speech.KURZ_BATCH_PROMPT,
     },
     "ch": {
         "voices": [
@@ -227,7 +234,7 @@ def _encode(raw: bytes, codec_args: list[str], speed: float = 1.0,
         in_path = os.path.join(tmp, "in.ogg")
         out_path = os.path.join(tmp, "out.ogg")
         Path(in_path).write_bytes(raw)
-        cmd = ["ffmpeg", "-y", "-i", in_path]
+        cmd = ["ffmpeg", "-nostdin", "-y", "-i", in_path]
         if duration is not None:
             cmd += ["-t", f"{duration:.3f}"]
         if speed != 1.0:
@@ -373,10 +380,13 @@ def _tts_to_ogg(text: str, voice: str, max_bytes: int) -> bytes | None:
             with tempfile.TemporaryDirectory() as tmp:
                 mp3_path = os.path.join(tmp, "tts.mp3")
                 ogg_path = os.path.join(tmp, "tts.ogg")
-                comm = edge_tts.Communicate(text, voice)
-                await comm.save(mp3_path)
+                if ist_suisse(voice):
+                    Path(mp3_path).write_bytes(synthese(text, voice))
+                else:
+                    comm = edge_tts.Communicate(text, voice)
+                    await comm.save(mp3_path)
                 subprocess.run(
-                    ["ffmpeg", "-y", "-i", mp3_path,
+                    ["ffmpeg", "-nostdin", "-y", "-i", mp3_path,
                      "-c:a", "libvorbis", "-ac", "1", "-ar", "22050",
                      "-q:a", "4", ogg_path],
                     capture_output=True, timeout=30)
@@ -395,8 +405,10 @@ def _tts_to_ogg(text: str, voice: str, max_bytes: int) -> bytes | None:
         if len(raw) <= max_bytes:
             return raw + b'\x00' * (max_bytes - len(raw))
         return raw  # caller handles oversized
+    except SuisseAbbruch:
+        raise
     except Exception as e:
-        print(f"    ⚠ Edge-TTS Fehler: {e}")
+        print(f"    ⚠ TTS Fehler: {e}")
         return None
 
 

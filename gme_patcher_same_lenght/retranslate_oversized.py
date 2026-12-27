@@ -219,7 +219,7 @@ async def _tts_to_mp3(text: str, mp3_path: str, voice: str) -> bool:
 def _mp3_to_ogg(mp3_path: str, ogg_path: str) -> bool:
     try:
         subprocess.run(
-            ["ffmpeg", "-y", "-i", mp3_path, "-c:a", "libvorbis",
+            ["ffmpeg", "-nostdin", "-y", "-i", mp3_path, "-c:a", "libvorbis",
              "-ac", OGG_CHANNELS, "-ar", OGG_SAMPLERATE, "-q:a", "4", ogg_path],
             check=True, capture_output=True,
         )
@@ -276,7 +276,7 @@ def _truncate_ogg_safe(raw: bytes, max_bytes: int) -> bytes:
             if target_dur < 0.1:
                 break
             subprocess.run(
-                ["ffmpeg", "-y", "-i", in_p, "-t", f"{target_dur:.3f}",
+                ["ffmpeg", "-nostdin", "-y", "-i", in_p, "-t", f"{target_dur:.3f}",
                  "-c:a", "libvorbis", "-ac", "1", "-ar", "22050", "-q:a", "4", out_p],
                 capture_output=True, timeout=30)
             result = Path(out_p).read_bytes()
@@ -302,7 +302,7 @@ def _compress_with_atempo(raw: bytes, target_len: int) -> bytes | None:
             Path(in_path).write_bytes(raw)
             try:
                 subprocess.run(
-                    ["ffmpeg", "-y", "-i", in_path,
+                    ["ffmpeg", "-nostdin", "-y", "-i", in_path,
                      "-filter:a", f"atempo={ratio:.4f}",
                      "-c:a", "libvorbis", "-ac", OGG_CHANNELS, "-ar", OGG_SAMPLERATE,
                      "-q:a", "4", out_path],

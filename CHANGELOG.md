@@ -1,5 +1,36 @@
 # Changelog – pipeline.py / Skripte / Notebooks
 
+## pipeline.py v46 + klang.py v5 – 2026-12-27
+### Aneinanderhängen statt mischen
+- Sprache wird vollständig ersetzt, Musik und Geräusche ohne Sprache bleiben im Original, beides wird
+  aneinandergehängt. Unter der neuen Stimme läuft nichts mehr, Trennreste und durchgerutschte deutsche Sätze
+  sind damit weg. Rauschsperre und `hintergrund/` entfallen
+- `nachhoeren()`: sucht in den erhaltenen Klängen nach übersehenen deutschen Wörtern
+- Leise Stellen (`LEISE`) und sehr kurze Klänge (`KLANG_RAND`, `KLANG_MITTE`) werden weggelassen
+- `compose.yaml`: Buch und Sprache kommen aus `.env` (`TIPTOI_GME`, `TIPTOI_LANGUAGE`)
+
+## pipeline.py v45 – 2026-12-27
+### Aussprache bei Suisse Speech
+- `suisse_speech.py`: Liste `AUSSPRACHE` schreibt Wörter nur für die Aufnahme um (Kätzli → Kaetzli, -käfer → -kääfer,
+  sägt → saegt), weil die Stimme das "ä" dort als "e" liest
+
+## pipeline.py v44 + klang.py v2 – 2026-12-27
+### Rauschen und leise deutsche Stimmen in den Geschichten
+- `_rauschsperre()`: Trennreste liegen rund 43 dB unter der Stimme, waren aber in den Pausen hörbar, weil das
+  Original dort völlig still ist. Der Hintergrund bleibt jetzt stumm, wo kein echtes Geräusch ist
+- Gemischte Spuren entstehen neu aus den vorhandenen MP3s, ohne neue Sprachausgabe
+
+## pipeline.py v43 + klang.py v1 – 2026-12-27
+### Geräusche und Musik bleiben erhalten, nur Sprache wird ersetzt
+- **Bug:** Whisper erfindet zu Geräuschen Text ("Das war's für heute. Bis zum nächsten Mal", "Rrrrr"), der dann
+  übersetzt und vorgelesen wurde, z.B. beim Tippen auf den Himmel
+- **Bug:** Mit `--offline` gab es keine Zeitstempel und damit nie einen Geräusch-Mix
+- Neu `klang.py`: teilt jede Spur ein (`klang`, `sprache`, `gemischt`), Ergebnis in `03_transcripts/{buch}/klang.json`
+- `klang` (Geräusche, Lachen, Lieder) behält das Original
+- `gemischt`: ein Demucs-Modell trennt die Stimme heraus, die neue Stimme liegt auf dem Original-Hintergrund
+- Alte Vertonungen solcher Spuren wandern nach `05_tts_output/{buch}/{sprache}/verworfen/`
+- Abschalten mit `--no-sounds`. Neue Abhängigkeit: `demucs`
+
 ## pipeline.py v42 – 2026-12-24
 ### Übersetzung mit Claude statt Mistral
 - Neu: `claude_cli.py` ruft `claude -p` auf, ohne Werkzeuge und ohne Projektkontext. Es gilt die Anmeldung von

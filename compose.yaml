@@ -1,0 +1,20 @@
+# Buch und Sprache in .env eintragen: TIPTOI_GME, TIPTOI_LANGUAGE (siehe .env.example)
+# Start:     docker compose up -d --build
+# Zusehen:   docker compose logs -f
+# Geräusche und Musik bleiben erhalten (Standard). Abschalten: "--no-sounds" an command anhängen
+# Anhalten:  docker compose stop   (danach mit "docker compose up -d" weiter, Fertiges wird übersprungen)
+services:
+  tiptoi:
+    build: .
+    image: tiptoi-translate
+    user: "${TIPTOI_UID:-1000}:${TIPTOI_GID:-1000}"   # Ausgabe: id -u / id -g
+    env_file: .env          # SUISSE_SPEECH_KEY, CLAUDE_CODE_OAUTH_TOKEN, TIPTOI_CLAUDE_MODEL
+    environment:
+      TIPTOI_CPU_THREADS: "4"
+    cpu_shares: 256         # andere Container haben Vorrang
+    volumes:
+      - .:/app
+      - cache:/home/tiptoi/.cache   # Whisper-Modell und Trennmodell (Stimme/Hintergrund, siehe klang.py)
+    command: ["${TIPTOI_GME:-01_input/buch.gme}", "--language", "${TIPTOI_LANGUAGE:-fr}", "--use-patcher-sl", "--offline", "--whisper-model", "medium"]
+volumes:
+  cache:

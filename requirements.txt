@@ -1,9 +1,12 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 faster-whisper
+av<19  # faster-whisper 1.2.1 läuft nicht mit PyAV 19
 edge-tts>=7.4.2
 python-dotenv
 emoji
 numpy
 resemblyzer
+setuptools<81  # webrtcvad (via resemblyzer) braucht pkg_resources
 scikit-learn
 torch
+demucs  # trennt Stimme und Hintergrund (klang.py)

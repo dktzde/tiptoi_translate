@@ -29,6 +29,18 @@ Eight edge-tts voices per language. The number is the speaker index in `speakers
 | 6 | `de-DE-ConradNeural` | m, Hochdeutsch |
 | 7 | `de-DE-KatjaNeural` | f, Hochdeutsch |
 
+## Schweizerdeutsch über Suisse Speech (`--language chs`, kostenpflichtig)
+
+Echter Dialekt (Standard: Baseldeutsch), braucht `SUISSE_SPEECH_KEY` in `.env`. Stimmen, Dialekt und Vortragsstil stehen in
+`suisse_speech.py`. Hörprobe aller Stimmen: `python suisse_speech.py ZIELORDNER`
+
+| Nr. | Stimme |
+|---|---|
+| 0 | `vera` |
+| 1 | `jonas` |
+| 2 | `lukas` |
+| 3 | `stefan` |
+
 ## Vogtländisch / Vogtlandish (`--language vo`)
 
 | Nr. | Stimme | Typ |

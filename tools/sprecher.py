@@ -42,10 +42,12 @@ def analyse(buch: str) -> None:
     from math import gcd
     import soundfile as sf
     import torch
-    from resemblyzer import VoiceEncoder, preprocess_wav
+    from resemblyzer import preprocess_wav
     from scipy.signal import resample_poly
+    sys.path.insert(0, str(ROOT))
+    from stimm_encoder import lade_encoder
     torch.set_num_threads(1)
-    enc = VoiceEncoder("cpu", verbose=False)
+    enc = lade_encoder(verbose=False)
     ids, E, F, D = [], [], [], []
     oggs = list((ROOT / "02_unpacked" / buch / "media").glob("*.ogg"))
     for i, p in enumerate(oggs):

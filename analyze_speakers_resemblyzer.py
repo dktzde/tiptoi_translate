@@ -21,6 +21,8 @@ from sklearn.cluster import KMeans
 from sklearn.metrics import silhouette_score
 from sklearn.preprocessing import normalize
 
+from stimm_encoder import lade_encoder
+
 TTTOOL = str(Path.home() / ".local/bin/tttool")
 BASE   = Path(__file__).parent
 
@@ -85,7 +87,7 @@ def main():
 
     print("Lade resemblyzer Modell (ggf. Download ~17 MB)...", flush=True)
     t0      = time.time()
-    encoder = VoiceEncoder(device="cpu")
+    encoder = lade_encoder()
     print(f"  Modell geladen in {time.time()-t0:.1f}s\n")
 
     print(f"Extrahiere Original-OGGs aus GME...")
